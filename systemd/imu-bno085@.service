@@ -1,0 +1,33 @@
+# Use imu-bno085@2.1.service for /dev/spidev2.1 (not @2-1).
+# Create a dedicated bno08x user/group and install the SDK for /usr/bin/python3.
+# Copy examples/python_basic_imu.py to /usr/local/bin/bno08x_imu.py.
+# Set per-sensor GPIO offsets in /etc/default/imu-bno085-2.1.
+# For a different gpiochip, also override DeviceAllow in a unit drop-in.
+[Unit]
+Description=BNO08x IMU on /dev/spidev%i
+Documentation=https://github.com/ceva-dsp/sh2
+
+[Service]
+Type=simple
+User=bno08x
+Group=bno08x
+Environment=BNO08X_GPIOCHIP=/dev/gpiochip0 BNO08X_HINTN=14 BNO08X_NRST=18 BNO08X_SPEED_HZ=2000000 BNO08X_RATE_HZ=100
+EnvironmentFile=-/etc/default/imu-bno085-%i
+ExecStart=/usr/bin/python3 /usr/local/bin/bno08x_imu.py --spidev /dev/spidev%i --gpiochip ${BNO08X_GPIOCHIP} --hintn ${BNO08X_HINTN} --nrst ${BNO08X_NRST} --speed-hz ${BNO08X_SPEED_HZ} --hz ${BNO08X_RATE_HZ} --seconds 0
+Restart=on-failure
+RestartSec=2
+KillSignal=SIGINT
+TimeoutStopSec=10
+DevicePolicy=closed
+DeviceAllow=/dev/spidev%i rw
+DeviceAllow=/dev/gpiochip0 rw
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

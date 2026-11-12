@@ -1,0 +1,7 @@
+# In-tree convenience entry point. The backend delegates to the canonical root
+# project and emits the SAME self-contained root sdist (never an archive that
+# needs ../src or ../README.md outside the extracted source tree).
+[build-system]
+requires = ["scikit-build-core>=0.8.1", "pybind11>=2.12"]
+build-backend = "bno08x_build_backend"
+backend-path = ["."]

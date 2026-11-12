@@ -1,0 +1,72 @@
+name: safety-and-distribution
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        gpiod: [system, v2]
+        shared: ['ON', 'OFF']
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libgpiod-dev
+      - name: Build real libgpiod 2.2.1 when selected
+        if: matrix.gpiod == 'v2'
+        run: |
+          curl --fail --location --retry 3 https://mirrors.edge.kernel.org/pub/software/libs/libgpiod/libgpiod-2.2.1.tar.xz -o /tmp/gpiod.tar.xz
+          tar -xf /tmp/gpiod.tar.xz -C /tmp
+          mkdir /tmp/gpiod-lib
+          cc -shared -fPIC -D_GNU_SOURCE -DGPIOD_VERSION_STR='"2.2.1"' \
+            -I/tmp/libgpiod-2.2.1/include /tmp/libgpiod-2.2.1/lib/*.c \
+            -o /tmp/gpiod-lib/libgpiod.so
+          echo 'GPIO_ARGS=-DBNO08X_LIBGPIOD_INCLUDE_DIR=/tmp/libgpiod-2.2.1/include -DBNO08X_LIBGPIOD_LIBRARY=/tmp/gpiod-lib/libgpiod.so' >> "$GITHUB_ENV"
+      - name: Build, test, install, and consume
+        run: |
+          cmake -S . -B build/ci -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=${{ matrix.shared }} -DBUILD_PYTHON_BINDINGS=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/install" ${GPIO_ARGS:-}
+          cmake --build build/ci -j2
+          ctest --test-dir build/ci --output-on-failure
+          cmake --install build/ci
+          cmake -S tests/consumer -B build/consumer -G Ninja \
+            -DCMAKE_PREFIX_PATH="$PWD/install" ${GPIO_ARGS:-}
+          cmake --build build/consumer
+          build/consumer/consumer
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libgpiod-dev
+      - run: |
+          cmake -S . -B build/asan -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+            -DBUILD_PYTHON_BINDINGS=OFF -DBUILD_EXAMPLES=OFF \
+            -DBNO08X_SANITIZER=address,undefined
+          cmake --build build/asan -j2
+          ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build/asan --output-on-failure
+  python-artifacts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build libgpiod-dev python3-dev
+      - run: python3 -m pip install build pytest scikit-build-core pybind11
+      - name: Build and test extracted source distribution
+        run: |
+          python3 -m build --sdist --outdir /tmp/dist .
+          python3 -m pip wheel --no-deps /tmp/dist/*.tar.gz --wheel-dir /tmp/wheels
+          python3 tests/check_artifacts.py /tmp/dist/*.tar.gz /tmp/wheels/*.whl
+          python3 -m pip install /tmp/wheels/*.whl
+          python3 -m pytest tests/python -q
+          python3 examples/python_basic_imu.py --mock --seconds 1 --hz 40
+          mkdir /tmp/source
+          tar -xf /tmp/dist/*.tar.gz -C /tmp/source
+          cmake -S /tmp/source/bno08x_sdk-1.0.0 -B /tmp/native -G Ninja -DBUILD_PYTHON_BINDINGS=OFF
+          cmake --build /tmp/native -j2
+          ctest --test-dir /tmp/native --output-on-failure
+      - name: Build standalone Python entry point
+        run: python3 -m pip wheel --no-deps ./python --wheel-dir /tmp/standalone

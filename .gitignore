@@ -66,3 +66,8 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+dist/

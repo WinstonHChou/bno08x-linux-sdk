@@ -1,0 +1,367 @@
+/* Linux spidev / libgpiod transport. SPDX-License-Identifier: MIT */
+#include <bno08x/linux_spi_hal.hpp>
+#include "shtp_framing.hpp"
+#include <gpiod.h>
+#include <linux/spi/spidev.h>
+#include <sys/ioctl.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+namespace bno08x {
+namespace {
+[[noreturn]] void fail(const std::string& message) {
+  throw std::system_error(errno ? errno : EIO, std::system_category(), message);
+}
+std::uint32_t clockUs() noexcept {
+  return static_cast<std::uint32_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+using Settings = std::unique_ptr<gpiod_line_settings, decltype(&gpiod_line_settings_free)>;
+using LineConfig = std::unique_ptr<gpiod_line_config, decltype(&gpiod_line_config_free)>;
+using RequestConfig = std::unique_ptr<gpiod_request_config, decltype(&gpiod_request_config_free)>;
+#endif
+}
+
+struct LinuxSpiHal::Impl {
+  explicit Impl(Config config) : cfg(std::move(config)) {}
+  ~Impl() { release(); }
+  Config cfg;
+  mutable std::mutex mutex;
+  mutable std::mutex stats_mutex;
+  Statistics stats;
+  std::atomic<int> last_errno{0};
+  int fd{-1};
+  gpiod_chip* chip{nullptr};
+  bool opened{false};
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+  gpiod_line_request* hint{nullptr};
+  gpiod_line_request* reset{nullptr};
+  gpiod_edge_event_buffer* events{nullptr};
+#else
+  gpiod_line* hint{nullptr};
+  gpiod_line* reset{nullptr};
+  bool hint_requested{false};
+  bool reset_requested{false};
+#endif
+  void bump(std::uint64_t Statistics::* field, std::uint64_t n = 1) {
+    std::lock_guard<std::mutex> lock(stats_mutex);
+    stats.*field += n;
+  }
+  // Always release requests before their parent chip; works at any open stage.
+  void release() noexcept {
+    opened = false;
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    if (hint) gpiod_line_request_release(hint);
+    if (reset) gpiod_line_request_release(reset);
+    if (events) gpiod_edge_event_buffer_free(events);
+    events = nullptr;
+#else
+    if (hint_requested) gpiod_line_release(hint);
+    if (reset_requested) gpiod_line_release(reset);
+    hint_requested = reset_requested = false;
+#endif
+    hint = nullptr; reset = nullptr;
+    if (chip) gpiod_chip_close(chip);
+    chip = nullptr;
+    if (fd >= 0) ::close(fd);
+    fd = -1;
+  }
+  int level() const {
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    return hint ? gpiod_line_request_get_value(hint, cfg.hintn_line_offset) : -1;
+#else
+    return hint_requested ? gpiod_line_get_value(hint) : -1;
+#endif
+  }
+  void drive(bool asserted) {
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    int rc = gpiod_line_request_set_value(reset, cfg.nrst_line_offset,
+        asserted ? GPIOD_LINE_VALUE_INACTIVE : GPIOD_LINE_VALUE_ACTIVE);
+#else
+    int rc = gpiod_line_set_value(reset, asserted ? 0 : 1);
+#endif
+    if (rc < 0) fail("drive NRST on " + cfg.gpio_chip_path);
+  }
+  unsigned edges(std::chrono::nanoseconds timeout, unsigned maximum) {
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    int ready = gpiod_line_request_wait_edge_events(hint, timeout.count());
+    if (ready < 0) fail("wait HINTN edge");
+    if (!ready) return 0;
+    int n = gpiod_line_request_read_edge_events(hint, events,
+        std::min(maximum, cfg.event_batch_size));
+#else
+    timespec ts{};
+    ts.tv_sec = static_cast<time_t>(timeout.count() / 1000000000);
+    ts.tv_nsec = static_cast<long>(timeout.count() % 1000000000);
+    int ready = gpiod_line_event_wait(hint, &ts);
+    if (ready < 0) fail("wait HINTN edge");
+    if (!ready) return 0;
+    std::vector<gpiod_line_event> buffer(std::min(maximum, cfg.event_batch_size));
+    int n = gpiod_line_event_read_multiple(hint, buffer.data(),
+                                          static_cast<unsigned>(buffer.size()));
+#endif
+    if (n < 0) fail("read HINTN edge events");
+    return static_cast<unsigned>(n);
+  }
+  long transfer(spi_ioc_transfer* segments, unsigned count, unsigned expected) {
+    long n = ::ioctl(fd, SPI_IOC_MESSAGE(count), segments);
+    if (n < 0) {
+      last_errno.store(errno);
+      fail("SPI_IOC_MESSAGE on " + cfg.spidev_path);
+    }
+    if (static_cast<unsigned long>(n) != expected)
+      throw std::runtime_error("Short SPI transfer on " + cfg.spidev_path);
+    return n;
+  }
+};
+
+bool LinuxSpiHalConfig::validate(std::string& warnings) const {
+  warnings.clear();
+  if (spidev_path.empty() || gpio_chip_path.empty())
+    throw std::invalid_argument("SPI and gpiochip paths must not be empty");
+  if (hintn_line_offset > 1024 || nrst_line_offset > 1024)
+    throw std::invalid_argument("GPIO offsets must be <= 1024");
+  if (hintn_line_offset == nrst_line_offset && hintn_line_name == nrst_line_name)
+    throw std::invalid_argument("HINTN and NRST must be distinct lines");
+  if (max_speed_hz < kSpeedFloorHz || max_speed_hz > kSpeedHardLimitHz)
+    throw std::invalid_argument("SPI speed outside supported range");
+  if (read_window_bytes < 4 || read_window_bytes > shtp::kMaxTransferIn - 4)
+    throw std::invalid_argument("read_window_bytes must be 4..1020");
+  if (spi_mode > 3 || (!allow_non_mode3 && spi_mode != 3))
+    throw std::invalid_argument("BNO08x requires SPI mode 3");
+  if (bits_per_word != 8 || lsb_first)
+    throw std::invalid_argument("SHTP requires 8-bit MSB-first SPI");
+  if (reset_assert_ms < 18 || reset_assert_ms > 10000 || reset_release_wait_ms > 10000)
+    throw std::invalid_argument("Invalid reset timings (assert 18..10000 ms)");
+  if (event_batch_size < 2 || event_batch_size > 4096)
+    throw std::invalid_argument("event_batch_size must be 2..4096");
+  if (idle_sleep_us > 5000 || boot_wait_timeout.count() < 0 || boot_wait_timeout.count() > 10000)
+    throw std::invalid_argument("Invalid idle or boot timeout");
+#if BNO08X_GPIOD_VERSION_MAJOR < 2
+  if (!hintn_line_name.empty() || !nrst_line_name.empty())
+    warnings = "libgpiod v1 uses numeric offsets instead of line names";
+#endif
+  return !warnings.empty();
+}
+LinuxSpiHal::Config LinuxSpiHal::defaultConfig() noexcept { return Config{}; }
+LinuxSpiHal::Config LinuxSpiHal::raspberryPiConfig() noexcept {
+  Config c; c.spidev_path = "/dev/spidev0.0";
+  c.hintn_line_offset = 17; c.nrst_line_offset = 27;
+  return c;
+}
+LinuxSpiHal::LinuxSpiHal(Config cfg) : impl_(std::make_unique<Impl>(std::move(cfg))) {
+  std::string warnings; impl_->cfg.validate(warnings);
+}
+LinuxSpiHal::~LinuxSpiHal() { close(); }
+LinuxSpiHal::LinuxSpiHal(LinuxSpiHal&&) noexcept = default;
+LinuxSpiHal& LinuxSpiHal::operator=(LinuxSpiHal&&) noexcept = default;
+
+void LinuxSpiHal::open() {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (impl_->opened) return;
+  impl_->release();
+  auto& c = impl_->cfg;
+  try {
+    impl_->chip = gpiod_chip_open(c.gpio_chip_path.c_str());
+    if (!impl_->chip) fail("gpiod_chip_open " + c.gpio_chip_path);
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    auto request = [&](bool output, unsigned& offset, const std::string& name) {
+      if (!name.empty()) {
+        int value = gpiod_chip_get_line_offset_from_name(impl_->chip, name.c_str());
+        if (value < 0) fail("resolve GPIO " + name);
+        offset = static_cast<unsigned>(value);
+      }
+      Settings settings(gpiod_line_settings_new(), gpiod_line_settings_free);
+      LineConfig lines(gpiod_line_config_new(), gpiod_line_config_free);
+      RequestConfig rc(gpiod_request_config_new(), gpiod_request_config_free);
+      if (!settings || !lines || !rc) fail("allocate GPIO configuration");
+      if (gpiod_line_settings_set_direction(settings.get(), output ?
+            GPIOD_LINE_DIRECTION_OUTPUT : GPIOD_LINE_DIRECTION_INPUT) < 0)
+        fail("set GPIO direction");
+      if (output) {
+        if (gpiod_line_settings_set_output_value(settings.get(), GPIOD_LINE_VALUE_INACTIVE) < 0)
+          fail("set NRST initial value");
+        if (c.reset_open_drain && gpiod_line_settings_set_drive(settings.get(), GPIOD_LINE_DRIVE_OPEN_DRAIN) < 0)
+          fail("set NRST drive");
+      } else {
+        if (gpiod_line_settings_set_bias(settings.get(), GPIOD_LINE_BIAS_PULL_UP) < 0 ||
+            gpiod_line_settings_set_edge_detection(settings.get(), GPIOD_LINE_EDGE_FALLING) < 0)
+          fail("set HINTN falling edge and pull-up");
+        gpiod_line_settings_set_debounce_period_us(settings.get(), c.hintn_debounce_us);
+      }
+      if (gpiod_line_config_add_line_settings(lines.get(), &offset, 1, settings.get()) < 0)
+        fail("add GPIO settings");
+      gpiod_request_config_set_consumer(rc.get(), c.gpio_consumer.c_str());
+      gpiod_request_config_set_event_buffer_size(rc.get(), c.event_batch_size);
+      auto* result = gpiod_chip_request_lines(impl_->chip, rc.get(), lines.get());
+      if (!result) fail("request GPIO line " + std::to_string(offset));
+      return result;
+    };
+    impl_->reset = request(true, c.nrst_line_offset, c.nrst_line_name);
+    impl_->hint = request(false, c.hintn_line_offset, c.hintn_line_name);
+    impl_->events = gpiod_edge_event_buffer_new(c.event_batch_size);
+    if (!impl_->events) fail("allocate edge buffer");
+#else
+    impl_->reset = gpiod_chip_get_line(impl_->chip, c.nrst_line_offset);
+    if (!impl_->reset) fail("get NRST line");
+    if (gpiod_line_request_output_flags(impl_->reset, c.gpio_consumer.c_str(),
+        c.reset_open_drain ? GPIOD_LINE_REQUEST_FLAG_OPEN_DRAIN : 0, 0) < 0)
+      fail("request NRST");
+    impl_->reset_requested = true;
+    impl_->hint = gpiod_chip_get_line(impl_->chip, c.hintn_line_offset);
+    if (!impl_->hint) fail("get HINTN line");
+    if (gpiod_line_request_falling_edge_events_flags(impl_->hint, c.gpio_consumer.c_str(),
+        GPIOD_LINE_REQUEST_FLAG_BIAS_PULL_UP) < 0) fail("request HINTN");
+    impl_->hint_requested = true;
+#endif
+    impl_->fd = ::open(c.spidev_path.c_str(), O_RDWR | O_CLOEXEC);
+    if (impl_->fd < 0) fail("open " + c.spidev_path);
+    std::uint32_t mode = c.spi_mode;
+    if (::ioctl(impl_->fd, SPI_IOC_WR_MODE32, &mode) < 0) fail("set SPI mode");
+    std::uint32_t actual = 0;
+    if (::ioctl(impl_->fd, SPI_IOC_RD_MODE32, &actual) < 0) fail("read SPI mode");
+    if (actual != mode) throw std::runtime_error("SPI mode readback mismatch");
+    auto speed = c.max_speed_hz;
+    if (::ioctl(impl_->fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0) fail("set SPI speed");
+    if (::ioctl(impl_->fd, SPI_IOC_WR_BITS_PER_WORD, &c.bits_per_word) < 0) fail("set SPI word size");
+    std::this_thread::sleep_for(std::chrono::milliseconds(c.reset_assert_ms));
+    impl_->drive(false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(c.reset_release_wait_ms));
+    impl_->opened = true;
+    impl_->bump(&Statistics::open_count);
+  } catch (...) { impl_->release(); throw; }
+}
+void LinuxSpiHal::close() noexcept {
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->release();
+}
+bool LinuxSpiHal::isOpen() const noexcept {
+  if (!impl_) return false;
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->opened;
+}
+const LinuxSpiHalConfig& LinuxSpiHal::config() const noexcept { return impl_->cfg; }
+std::string LinuxSpiHal::describe() const {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return "linux_spi{" + impl_->cfg.spidev_path + ", " + impl_->cfg.gpio_chip_path + "}";
+}
+bool LinuxSpiHal::dataReady() const noexcept {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  return impl_->opened && impl_->level() == 0;
+}
+int LinuxSpiHal::read(std::uint8_t* buffer, unsigned len, std::uint32_t& timestamp) {
+  std::unique_lock<std::mutex> lock(impl_->mutex);
+  if (!impl_->opened) return 0;
+  if (!buffer || len < 4) return status::kBadParam;
+  int level = impl_->level();
+  if (level < 0) fail("read HINTN");
+  if (level) {
+    auto pause = impl_->cfg.idle_sleep_us;
+    lock.unlock();
+    std::this_thread::sleep_for(std::chrono::microseconds(pause));
+    return 0;
+  }
+  std::array<std::uint8_t, 4> header{};
+  std::vector<std::uint8_t> payload(impl_->cfg.read_window_bytes);
+  spi_ioc_transfer segments[2]{};
+  segments[0].rx_buf = reinterpret_cast<std::uintptr_t>(header.data());
+  segments[0].len = 4;
+  segments[1].rx_buf = reinterpret_cast<std::uintptr_t>(payload.data());
+  segments[1].len = static_cast<std::uint32_t>(payload.size());
+  for (auto& s : segments) {
+    s.speed_hz = impl_->cfg.max_speed_hz; s.bits_per_word = 8; s.cs_change = 0;
+  }
+  const auto now = clockUs();
+  try {
+    impl_->transfer(segments, 2, static_cast<unsigned>(4 + payload.size()));
+    auto h = detail::decodeHeader(header.data());
+    if (!h.well_formed) { impl_->bump(&Statistics::malformed_headers); return 0; }
+    // Validate before ANY copy. No follow-up ioctl can preserve this CS.
+    if (h.length > len || h.payloadLength() > payload.size()) {
+      impl_->bump(&Statistics::payload_too_large);
+      throw std::runtime_error("SHTP payload exceeds configured SPI receive window; reset and increase read_window_bytes");
+    }
+    std::memcpy(buffer, header.data(), 4);
+    std::memcpy(buffer + 4, payload.data(), h.payloadLength());
+    timestamp = now;
+    impl_->bump(&Statistics::shtp_transfers_read);
+    impl_->bump(&Statistics::shtp_bytes_read, h.length);
+    return h.length;
+  } catch (...) { impl_->bump(&Statistics::read_errors); throw; }
+}
+int LinuxSpiHal::write(const std::uint8_t* data, unsigned len) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (!impl_->opened) return status::kError;
+  if (!data || len < 4 || len > shtp::kMaxTransferOut) return status::kBadParam;
+  spi_ioc_transfer segment{};
+  segment.tx_buf = reinterpret_cast<std::uintptr_t>(data);
+  segment.len = len; segment.speed_hz = impl_->cfg.max_speed_hz;
+  segment.bits_per_word = 8; segment.cs_change = 0;
+  try {
+    impl_->transfer(&segment, 1, len);
+    impl_->bump(&Statistics::shtp_transfers_written);
+    impl_->bump(&Statistics::shtp_bytes_written, len);
+    std::this_thread::sleep_for(std::chrono::microseconds(impl_->cfg.write_guard_us));
+    return static_cast<int>(len);
+  } catch (...) { impl_->bump(&Statistics::write_errors); throw; }
+}
+std::uint32_t LinuxSpiHal::getTimeUs() const noexcept { return clockUs(); }
+void LinuxSpiHal::reset() {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  if (!impl_->opened) throw std::runtime_error("reset on closed LinuxSpiHal");
+  impl_->drive(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_assert_ms));
+  impl_->drive(false);
+  std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_release_wait_ms));
+  impl_->bump(&Statistics::reset_count);
+}
+PollResult LinuxSpiHal::poll(std::chrono::milliseconds timeout, unsigned max_messages) {
+  if (timeout.count() < 0) throw std::invalid_argument("poll timeout must be nonnegative");
+  const auto start = std::chrono::steady_clock::now();
+  const auto deadline = start + timeout;
+  PollResult result;
+  // Short locked slices let close/reset take ownership without invalidating a
+  // request in use. After the first edge only drain events already queued.
+  for (;;) {
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    if (!impl_->opened) { result.timed_out = true; break; }
+    bool asserted = impl_->level() == 0;
+    auto remaining = std::max(std::chrono::nanoseconds::zero(),
+        std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()));
+    auto wait = asserted || result.events ? std::chrono::nanoseconds::zero() :
+        std::min(remaining, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::milliseconds(5)));
+    unsigned n = impl_->edges(wait, std::max(1u, max_messages) - result.events);
+    result.events += n;
+    if (asserted || result.events || std::chrono::steady_clock::now() >= deadline) {
+      if (!asserted && !result.events) result.timed_out = true;
+      break;
+    }
+    lock.unlock();
+    std::this_thread::yield();
+  }
+  result.elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
+  if (result.events) impl_->bump(&Statistics::irq_events, result.events);
+  return result;
+}
+Statistics LinuxSpiHal::statistics() const {
+  std::lock_guard<std::mutex> lock(impl_->stats_mutex); return impl_->stats;
+}
+void LinuxSpiHal::resetStatistics() noexcept {
+  std::lock_guard<std::mutex> lock(impl_->stats_mutex); impl_->stats = {};
+}
+int LinuxSpiHal::lastErrno() const noexcept { return impl_->last_errno.load(); }
+} // namespace bno08x

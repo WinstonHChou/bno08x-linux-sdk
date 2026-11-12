@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project(bno08x_install_consumer LANGUAGES CXX)
+find_package(bno08x_sdk 1.0 REQUIRED CONFIG)
+add_executable(consumer main.cpp)
+target_link_libraries(consumer PRIVATE bno08x::bno08x_sdk)

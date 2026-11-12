@@ -1,0 +1,12 @@
+# EXAMPLE ONLY: verify these exact nodes on your board before installing.
+# Create group bno08x and add only the dedicated IMU service user to it.
+# Change spidev2.1 / gpiochip0 to match the actual wiring. Do not use wildcard
+# device matches: that grants access to unrelated SPI, IIO and input devices.
+# GPIO character-device permissions apply to the WHOLE chip, not just two lines;
+# membership must therefore be treated as privileged hardware access.
+# sudo groupadd -f bno08x
+# sudo useradd --system --gid bno08x --no-create-home --shell /usr/sbin/nologin bno08x
+# sudo cp 99-bno08x-jetson.rules /etc/udev/rules.d/
+# sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="spidev", KERNEL=="spidev2.1", GROUP="bno08x", MODE="0660"
+SUBSYSTEM=="gpio", KERNEL=="gpiochip0", GROUP="bno08x", MODE="0660"

@@ -1,0 +1,128 @@
+# =============================================================================
+#  bno08x-sdk - Python bindings build configuration
+#
+#  Two supported ways to build:
+#    1. pip install .            (scikit-build-core drives CMake for you)
+#    2. cmake -B build -DBUILD_PYTHON_BINDINGS=ON && cmake --build build
+# =============================================================================
+[build-system]
+requires = [
+    "scikit-build-core>=0.8.1",
+    "pybind11>=2.12",
+]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "bno08x-sdk"
+version = "1.0.0"
+description = "Experimental C++ SDK and Python bindings for BNO08x (CEVA SH-2) hubs on Linux SPI"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "Winston Chou" }]
+keywords = [
+    "bno085",
+    "bno080",
+    "imu",
+    "ahrs",
+    "sensor-fusion",
+    "jetson",
+    "orin-nano",
+    "raspberry-pi",
+    "spidev",
+    "libgpiod",
+    "robotics",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Manufacturing",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: System :: Hardware :: Hardware Drivers",
+    "Typing :: Typed",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=7.0", "pytest-timeout>=2.1"]
+dev = ["pytest>=7.0", "ruff>=0.4"]
+
+[project.urls]
+Homepage = "https://github.com/winston-chou/bno08x-linux-sdk"
+Repository = "https://github.com/winston-chou/bno08x-linux-sdk"
+Issues = "https://github.com/winston-chou/bno08x-linux-sdk/issues"
+
+# -----------------------------------------------------------------------------
+# scikit-build-core configuration
+# -----------------------------------------------------------------------------
+[tool.scikit-build]
+cmake.version = ">=3.22"
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+minimum-version = "0.8"
+
+# The extension is built per interpreter: the driver touches spidev and
+# libgpiod directly and pybind11 does not use the limited API here.
+
+# Ship the type stubs next to the compiled module.
+wheel.packages = []
+wheel.exclude = ["**/*.cmake", "**/CMakeLists.txt"]
+
+sdist.cmake = true
+sdist.include = [
+    "CMakeLists.txt",
+    "cmake/**",
+    "include/**",
+    "src/**",
+    "python/**",
+    "examples/**",
+    "udev/**",
+    "tests/**",
+    "third_party/**",
+    "systemd/**",
+    "README.md",
+    "SAFETY_FIXES.md",
+    "LICENSE",
+    # Explicit includes win over sdist.exclude in classic scikit-build-core.
+    # Negate cache matches here as well, including pre-existing tracked files.
+    "!**/__pycache__/**",
+    "!**/*.pyc",
+]
+sdist.exclude = ["build/**", "build-*/**", ".git/**", "**/__pycache__/**", "**/*.pyc"]
+
+# Every option that must stay off for a lean wheel.
+[tool.scikit-build.cmake.define]
+BUILD_PYTHON_BINDINGS = "ON"
+BUILD_EXAMPLES = "OFF"
+BNO08X_BUILD_TESTS = "OFF"
+BNO08X_INSTALL = "OFF"
+BNO08X_ENABLE_WERROR = "OFF"
+CMAKE_POLICY_DEFAULT_CMP0076 = "NEW"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python"]
+python_files = ["test_*.py"]
+addopts = "-ra --strict-markers"
+markers = [
+    "hardware: test requires a physically connected BNO08x (deselect with '-m \"not hardware\"')",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py38"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "C4"]
+ignore = ["E501"]
