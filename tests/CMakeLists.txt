@@ -63,7 +63,21 @@ if(TARGET cpp_uart_imu AND NOT CMAKE_CROSSCOMPILING)
   endif()
 endif()
 
+if(TARGET cpp_i2c_imu)
+  add_test(NAME bno08x.i2c_cli_help COMMAND cpp_i2c_imu --help)
+  set_tests_properties(bno08x.i2c_cli_help PROPERTIES LABELS "example" TIMEOUT 5)
+endif()
+
 if(BNO08X_GPIOD_VERSION_MAJOR EQUAL 1)
+  add_executable(bno08x_i2c_transport i2c_transport.cpp unit/test_main.cpp
+    ../src/linux_i2c_hal.cpp ../src/shtp_framing.cpp)
+  target_include_directories(bno08x_i2c_transport PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+  target_link_libraries(bno08x_i2c_transport PRIVATE bno08x_sdk Bno08x::gpiod bno08x::compiler_settings)
+  target_link_options(bno08x_i2c_transport PRIVATE
+    -Wl,--wrap=open -Wl,--wrap=close -Wl,--wrap=ioctl -Wl,--wrap=read -Wl,--wrap=write)
+  add_test(NAME bno08x.i2c_transport COMMAND bno08x_i2c_transport)
+  set_tests_properties(bno08x.i2c_transport PROPERTIES LABELS "transport" TIMEOUT 10)
+
   add_executable(bno08x_transport_faults transport_faults.cpp
     ../src/linux_spi_hal.cpp ../src/shtp_framing.cpp ../src/hal_interface.cpp)
   target_include_directories(bno08x_transport_faults PRIVATE

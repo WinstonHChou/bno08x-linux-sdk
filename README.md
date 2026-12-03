@@ -1,14 +1,14 @@
 # bno08x-linux-sdk
 
-C++17 Linux SPI SDK, an experimental standard UART-SHTP backend, and separate
-pybind11 bindings for the **BNO080/BNO085/BNO08x
+C++17 Linux SDK with SPI, standard UART-SHTP, and I²C-SHTP transports, and
+separate pybind11 bindings for the **BNO080/BNO085/BNO08x
 sensor hub**, built on the official [CEVA SH-2 driver](https://github.com/ceva-dsp/sh2)
 (**v1.4.0**). The native `libbno08x_sdk` has no Python dependency.
 
 **Status: experimental / hardware acceptance pending.** The review remediation
 adds memory-safety checks, finite protocol deadlines, ownership enforcement and
 lifecycle regression tests. Passing mocks and build tests is not evidence of
-correct physical SPI behavior, 1 kHz performance, or production readiness.
+correct physical transport behavior, 1 kHz performance, or production readiness.
 
 Two important limitations remain:
 
@@ -28,6 +28,7 @@ Two important limitations remain:
 
 * [Hardware and wiring](#hardware-and-wiring)
 * [Standard UART-SHTP foundation](docs/UART_SHTP.md)
+* [I²C-SHTP](docs/I2C_SHTP.md)
 * [Build and install](#build-and-install)
 * [C++ API](#c-api)
 * [Python API](#python-api)
@@ -41,9 +42,11 @@ Two important limitations remain:
 ## Hardware and wiring
 
 Primary intended target: **NVIDIA Jetson Orin Nano, JetPack 7+, kernel 6.8+**.
-The code also builds for other Linux SBCs, including Raspberry Pi, with spidev
-and **libgpiod 1.x or 2.x**. Build verification on aarch64 Linux is not board
+The code also builds for other Linux SBCs, including Raspberry Pi, with
+**libgpiod 1.x or 2.x**. Build verification on aarch64 Linux is not board
 validation. Raw BMI088/BMM-series sensors are not BNO08x SH-2 hubs.
+The wiring below is for SPI; see the [UART](docs/UART_SHTP.md) and
+[I²C](docs/I2C_SHTP.md) guides for the other transports.
 
 Use **3.3 V logic**, a common ground, SPI **mode 3**, MSB first, 8 bits/word.
 Default SPI clock is **2 MHz**; the SDK caps it at **3 MHz**. Connect:
@@ -119,6 +122,18 @@ For the captured firmware that omits UART-timeout metadata, an explicit
 `--allow-missing-bsn-timeout` compatibility option uses fresh BSNs and immediate
 write submission; strict mode remains the default. Its unknown expiry and
 physical timing caveats are documented in the UART guide.
+
+## I²C-SHTP
+
+`LinuxI2cHal` uses raw Linux `i2c-dev` transactions with STOP and requires the
+active-low INT/HINTN input and a clock-stretch-capable adapter. Both protocol
+straps are LOW at reset; the addresses are `0x4a` and `0x4b`. Automatic startup
+reset is opt-in via an NRST GPIO (push-pull by default; open-drain opt-in). One
+Jetson Orin Nano setup confirmed startup, a product-ID round trip, and clean
+back-to-back 10 Hz rotation-vector runs using both external reset and automatic
+`--nrst` (push-pull). An earlier 50 Hz run experienced repeated I/O errors. See
+[wiring and bring-up commands](docs/I2C_SHTP.md). C++: `cpp_i2c_imu`; Python:
+`create_i2c_device(i2c, cfg)`.
 
 ## Build and install
 

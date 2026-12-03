@@ -94,6 +94,7 @@ set(BNO08X_PUBLIC_HEADERS
   include/bno08x/hal_interface.hpp
   include/bno08x/linux_spi_hal.hpp
   include/bno08x/linux_uart_hal.hpp
+  include/bno08x/linux_i2c_hal.hpp
   include/bno08x/bno085.hpp
 )
 if(BNO08X_WITH_MOCK_HAL)
@@ -107,6 +108,7 @@ set(BNO08X_SOURCES
   src/sh2_bridge.cpp
   src/linux_spi_hal.cpp
   src/linux_uart_hal.cpp
+  src/linux_i2c_hal.cpp
   src/uart_framing.cpp
   src/bno085.cpp
 )

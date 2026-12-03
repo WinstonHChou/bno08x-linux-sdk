@@ -20,6 +20,9 @@ def check(path):
                            "include/bno08x/linux_uart_hal.hpp", "src/linux_uart_hal.cpp",
                            "src/uart_framing.cpp", "tests/unit/test_uart.cpp",
                            "docs/UART_SHTP.md", "tests/fixtures/uart_advert_no_timeout.hex",
+                           "include/bno08x/linux_i2c_hal.hpp", "src/linux_i2c_hal.cpp",
+                           "tests/i2c_transport.cpp", "tests/python/test_i2c.py",
+                           "examples/cpp_i2c_imu.cpp", "docs/I2C_SHTP.md",
                            "third_party/Apache-2.0.txt", "pyproject.toml"):
                 assert any(n.endswith(suffix) for n in names), (path, suffix)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names), path

@@ -24,6 +24,7 @@
  */
 #include <bno08x/bno085.hpp>
 #include <bno08x/hal_interface.hpp>
+#include <bno08x/linux_i2c_hal.hpp>
 #include <bno08x/linux_spi_hal.hpp>
 #include <bno08x/linux_uart_hal.hpp>
 #include <bno08x/mock_hal.hpp>
@@ -678,6 +679,29 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       .def("last_errno", &LinuxSpiHal::lastErrno)
       .def("__repr__", [](const LinuxSpiHal& h) { return "LinuxSpiHal(" + h.describe() + ")"; });
 
+  py::class_<LinuxI2cHalConfig>(m, "LinuxI2cHalConfig", "Experimental I2C-SHTP configuration; HINTN required.")
+      .def(py::init<>())
+      .def_readwrite("device_path", &LinuxI2cHalConfig::device_path)
+      .def_readwrite("address", &LinuxI2cHalConfig::address)
+      .def_readwrite("gpio_chip_path", &LinuxI2cHalConfig::gpio_chip_path)
+      .def_readwrite("hintn_line_offset", &LinuxI2cHalConfig::hintn_line_offset)
+      .def_readwrite("nrst_line_offset", &LinuxI2cHalConfig::nrst_line_offset)
+      .def_readwrite("reset_open_drain", &LinuxI2cHalConfig::reset_open_drain)
+      .def_readwrite("verbose_bring_up", &LinuxI2cHalConfig::verbose_bring_up)
+      .def_property("reset_release_wait_ms",
+          [](const LinuxI2cHalConfig& c) { return c.reset_release_wait.count(); },
+          [](LinuxI2cHalConfig& c, int ms) { c.reset_release_wait = std::chrono::milliseconds(ms); })
+      .def_property("continuation_timeout_ms",
+          [](const LinuxI2cHalConfig& c) { return c.continuation_timeout.count(); },
+          [](LinuxI2cHalConfig& c, int ms) { c.continuation_timeout = std::chrono::milliseconds(ms); })
+      .def("validate", &LinuxI2cHalConfig::validate);
+
+  py::class_<LinuxI2cHal, HalInterface>(m, "LinuxI2cHal", "Raw Linux i2c-dev + HINTN; optional NRST.")
+      .def(py::init<LinuxI2cHalConfig>(), py::arg("config"))
+      .def("statistics", &LinuxI2cHal::statistics, py::call_guard<py::gil_scoped_release>())
+      .def("reset_statistics", &LinuxI2cHal::resetStatistics, py::call_guard<py::gil_scoped_release>())
+      .def("last_errno", &LinuxI2cHal::lastErrno);
+
   py::class_<LinuxUartHalConfig>(m, "LinuxUartHalConfig", "Experimental standard UART-SHTP configuration (not RVC).")
       .def(py::init<>())
       .def_readwrite("device_path", &LinuxUartHalConfig::device_path)
@@ -1279,6 +1303,13 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       py::arg("spi_config"), py::arg("config") = Bno085::Config(),
       py::return_value_policy::take_ownership,
       "Build the transport and the device in one call (does not open them).");
+
+  m.def("create_i2c_device", [](const LinuxI2cHalConfig& i2c, const Bno085::Config& config) {
+    i2c.validate();
+    if (i2c.nrst_line_offset < 0 && (config.hardware_reset_on_open || config.reset_recovery_on_open))
+      throw std::invalid_argument("I2C external reset requires both reset flags false, or configure nrst_line_offset");
+    return PythonDevice(track(new Bno085(std::make_unique<LinuxI2cHal>(i2c), config)));
+  }, py::arg("i2c_config"), py::arg("config"), "Construct an I2C-SHTP device (does not open it).");
 
   m.def("create_uart_device", [](const LinuxUartHalConfig& uart, const Bno085::Config& config) {
     if (config.hardware_reset_on_open || config.reset_recovery_on_open)

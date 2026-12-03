@@ -2,9 +2,8 @@
  * bno08x/hal_interface.hpp - Transport abstraction used by the Bno085 driver.
  *
  * The abstract HAL exists so the SDK core never knows whether bytes travelled
- * over spidev, a USB/UART bridge, a simulator, or straight out of a recorded
- * transcript.  It is also the seam that makes hardware-free unit testing and
- * I2C back-ends possible without touching bno085.cpp.
+ * over spidev, i2c-dev, a UART, a simulator, or straight out of a recorded
+ * transcript. It is also the seam for hardware-free unit testing.
  *
  * The contract is a C++ restatement of the CEVA @c sh2_Hal_t callback set
  * (sh2_hal.h); implementations therefore have to honour exactly the same
@@ -97,8 +96,9 @@ class BNO08X_API HalInterface {
    * @brief Read one complete SHTP transfer, if any is pending.
    *
    * Contract inherited from @c sh2_Hal_t::read:
-   *   - On success the caller's buffer holds a full transfer (4-byte header +
-   *     payload) and the number of bytes is returned (> 0).
+   *   - On success the caller's buffer holds one transfer (4-byte header +
+   *     any payload bytes in this fragment) and the number of bytes is returned
+   *     (> 0). A logical SHTP cargo may span multiple transfers.
    *   - When no transfer is complete the function returns 0 without blocking
    *     indefinitely; implementations may apply a short internal sleep to keep
    *     the CEVA service loops off the CPU.
@@ -126,9 +126,9 @@ class BNO08X_API HalInterface {
   /**
    * @brief Request the transport's reset mechanism, if supported.
    *
-   * Linux SPI pulses NRST and waits for HINTN readiness, not decoded reset
-   * completion. The initial UART-SHTP backend requires external reset and
-   * throws here; disable Bno085 startup/recovery hardware reset for that HAL.
+   * Linux SPI and I2C can pulse NRST if the HAL owns the line. This does not
+   * prove decoded reset completion. In external-reset configurations (always
+   * for UART-SHTP), reset() throws; disable Bno085 startup/recovery hardware reset.
    */
   virtual void reset() = 0;
 

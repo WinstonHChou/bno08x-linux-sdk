@@ -416,6 +416,19 @@ class LinuxSpiHalConfig:
     def raspberry_pi() -> "LinuxSpiHalConfig": ...
     def validate(self) -> Tuple[bool, str, bool]: ...
 
+class LinuxI2cHalConfig:
+    device_path: str
+    address: int
+    gpio_chip_path: str
+    hintn_line_offset: int
+    nrst_line_offset: int
+    reset_open_drain: bool
+    reset_release_wait_ms: int
+    continuation_timeout_ms: int
+    verbose_bring_up: bool
+    def __init__(self) -> None: ...
+    def validate(self) -> None: ...
+
 class LinuxUartHalConfig:
     device_path: str
     baud_rate: int
@@ -442,6 +455,12 @@ class HalInterface:
 
 class LinuxSpiHal(HalInterface):
     def __init__(self, config: LinuxSpiHalConfig) -> None: ...
+    def statistics(self) -> Statistics: ...
+    def reset_statistics(self) -> None: ...
+    def last_errno(self) -> int: ...
+
+class LinuxI2cHal(HalInterface):
+    def __init__(self, config: LinuxI2cHalConfig) -> None: ...
     def statistics(self) -> Statistics: ...
     def reset_statistics(self) -> None: ...
     def last_errno(self) -> int: ...
@@ -652,6 +671,7 @@ def open_device(
     spi_config: LinuxSpiHalConfig, config: Bno085Config = ...
 ) -> Bno085:
     """Build the transport, open the hub and return a device ready to stream."""
+def create_i2c_device(i2c_config: LinuxI2cHalConfig, config: Bno085Config) -> Bno085: ...
 def create_uart_device(
     uart_config: LinuxUartHalConfig, config: Bno085Config
 ) -> Bno085: ...
@@ -688,6 +708,9 @@ __all__ = [
     "EulerAngles",
     "EulerAnglesDegrees",
     "HalInterface",
+    "LinuxI2cHal",
+    "LinuxI2cHalConfig",
+    "create_i2c_device",
     "LinuxSpiHal",
     "LinuxSpiHalConfig",
     "LinuxUartHalConfig",
