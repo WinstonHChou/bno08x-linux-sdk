@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -46,6 +47,23 @@ struct LinuxSpiHal::Impl {
   int fd{-1};
   gpiod_chip* chip{nullptr};
   bool opened{false};
+  unsigned diagnostic_lines{0};
+  void diagnostic(const char* phase, const std::uint8_t* header = nullptr) noexcept {
+    if (!cfg.verbose_bring_up) return;
+    if (diagnostic_lines > 32) return;
+    if (diagnostic_lines++ == 32) {
+      std::fprintf(stderr, "bno08x: further transport diagnostics suppressed for this session\n");
+      return;
+    }
+    if (header) {
+      std::fprintf(stderr, "bno08x: %s: %s header=%02x %02x %02x %02x\n",
+          cfg.spidev_path.c_str(), phase, static_cast<unsigned>(header[0]),
+          static_cast<unsigned>(header[1]), static_cast<unsigned>(header[2]),
+          static_cast<unsigned>(header[3]));
+    } else {
+      std::fprintf(stderr, "bno08x: %s: %s\n", cfg.spidev_path.c_str(), phase);
+    }
+  }
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
   gpiod_line_request* hint{nullptr};
   gpiod_line_request* reset{nullptr};
@@ -87,6 +105,7 @@ struct LinuxSpiHal::Impl {
 #endif
   }
   void drive(bool asserted) {
+    if (!cfg.control_reset) throw std::logic_error("NRST is externally owned (control_reset=false)");
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
     int rc = gpiod_line_request_set_value(reset, cfg.nrst_line_offset,
         asserted ? GPIOD_LINE_VALUE_INACTIVE : GPIOD_LINE_VALUE_ACTIVE);
@@ -94,6 +113,34 @@ struct LinuxSpiHal::Impl {
     int rc = gpiod_line_set_value(reset, asserted ? 0 : 1);
 #endif
     if (rc < 0) fail("drive NRST on " + cfg.gpio_chip_path);
+  }
+  void waitReady(std::chrono::milliseconds timeout, const char* phase) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+      const int value = level();
+      if (value < 0) fail("read HINTN while waiting for " + std::string(phase));
+      if (value == 0) return;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        last_errno.store(ETIMEDOUT);
+        throw std::system_error(ETIMEDOUT, std::system_category(),
+            "HINTN stayed HIGH before " + std::string(phase) +
+            " on " + cfg.spidev_path + "; PS0/WAKE is not controlled by this HAL");
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+  }
+  void readBytes(std::uint8_t* buffer, unsigned length) {
+    // NULL TX is specified to clock zeros, but some controllers select a
+    // different path for RX-only transfers. Use explicit full-duplex buffers
+    // to match the reference driver's physical transaction shape.
+    const std::vector<std::uint8_t> zeros(length, 0);
+    spi_ioc_transfer segment{};
+    segment.tx_buf = reinterpret_cast<std::uintptr_t>(zeros.data());
+    segment.rx_buf = reinterpret_cast<std::uintptr_t>(buffer);
+    segment.len = length;
+    segment.speed_hz = cfg.max_speed_hz;
+    segment.bits_per_word = 8;
+    transfer(&segment, 1, length);  // Separate TX/RX storage; CS releases afterwards.
   }
   unsigned edges(std::chrono::nanoseconds timeout, unsigned maximum) {
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
@@ -132,14 +179,18 @@ bool LinuxSpiHalConfig::validate(std::string& warnings) const {
   warnings.clear();
   if (spidev_path.empty() || gpio_chip_path.empty())
     throw std::invalid_argument("SPI and gpiochip paths must not be empty");
-  if (hintn_line_offset > 1024 || nrst_line_offset > 1024)
+  if (hintn_line_offset > 1024 || (control_reset && nrst_line_offset > 1024))
     throw std::invalid_argument("GPIO offsets must be <= 1024");
-  if (hintn_line_offset == nrst_line_offset && hintn_line_name == nrst_line_name)
+  if (control_reset && hintn_line_offset == nrst_line_offset && hintn_line_name == nrst_line_name)
     throw std::invalid_argument("HINTN and NRST must be distinct lines");
   if (max_speed_hz < kSpeedFloorHz || max_speed_hz > kSpeedHardLimitHz)
     throw std::invalid_argument("SPI speed outside supported range");
+  if (read_mode != SpiReadMode::HeaderPeek && read_mode != SpiReadMode::FixedWindow)
+    throw std::invalid_argument("Invalid SPI read_mode");
   if (read_window_bytes < 4 || read_window_bytes > shtp::kMaxTransferIn - 4)
     throw std::invalid_argument("read_window_bytes must be 4..1020");
+  if (io_ready_timeout.count() < 0 || io_ready_timeout.count() > 1000)
+    throw std::invalid_argument("io_ready_timeout must be 0..1000 ms");
   if (spi_mode > 3 || (!allow_non_mode3 && spi_mode != 3))
     throw std::invalid_argument("BNO08x requires SPI mode 3");
   if (bits_per_word != 8 || lsb_first)
@@ -173,6 +224,8 @@ void LinuxSpiHal::open() {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (impl_->opened) return;
   impl_->release();
+  impl_->diagnostic_lines = 0;
+  impl_->last_errno.store(0);
   auto& c = impl_->cfg;
   try {
     impl_->chip = gpiod_chip_open(c.gpio_chip_path.c_str());
@@ -192,7 +245,7 @@ void LinuxSpiHal::open() {
             GPIOD_LINE_DIRECTION_OUTPUT : GPIOD_LINE_DIRECTION_INPUT) < 0)
         fail("set GPIO direction");
       if (output) {
-        if (gpiod_line_settings_set_output_value(settings.get(), GPIOD_LINE_VALUE_INACTIVE) < 0)
+        if (gpiod_line_settings_set_output_value(settings.get(), GPIOD_LINE_VALUE_ACTIVE) < 0)
           fail("set NRST initial value");
         if (c.reset_open_drain && gpiod_line_settings_set_drive(settings.get(), GPIOD_LINE_DRIVE_OPEN_DRAIN) < 0)
           fail("set NRST drive");
@@ -210,17 +263,19 @@ void LinuxSpiHal::open() {
       if (!result) fail("request GPIO line " + std::to_string(offset));
       return result;
     };
-    impl_->reset = request(true, c.nrst_line_offset, c.nrst_line_name);
+    if (c.control_reset) impl_->reset = request(true, c.nrst_line_offset, c.nrst_line_name);
     impl_->hint = request(false, c.hintn_line_offset, c.hintn_line_name);
     impl_->events = gpiod_edge_event_buffer_new(c.event_batch_size);
     if (!impl_->events) fail("allocate edge buffer");
 #else
-    impl_->reset = gpiod_chip_get_line(impl_->chip, c.nrst_line_offset);
-    if (!impl_->reset) fail("get NRST line");
-    if (gpiod_line_request_output_flags(impl_->reset, c.gpio_consumer.c_str(),
-        c.reset_open_drain ? GPIOD_LINE_REQUEST_FLAG_OPEN_DRAIN : 0, 0) < 0)
-      fail("request NRST");
-    impl_->reset_requested = true;
+    if (c.control_reset) {
+      impl_->reset = gpiod_chip_get_line(impl_->chip, c.nrst_line_offset);
+      if (!impl_->reset) fail("get NRST line");
+      if (gpiod_line_request_output_flags(impl_->reset, c.gpio_consumer.c_str(),
+          c.reset_open_drain ? GPIOD_LINE_REQUEST_FLAG_OPEN_DRAIN : 0, 1) < 0)
+        fail("request NRST");
+      impl_->reset_requested = true;
+    }
     impl_->hint = gpiod_chip_get_line(impl_->chip, c.hintn_line_offset);
     if (!impl_->hint) fail("get HINTN line");
     if (gpiod_line_request_falling_edge_events_flags(impl_->hint, c.gpio_consumer.c_str(),
@@ -237,11 +292,10 @@ void LinuxSpiHal::open() {
     auto speed = c.max_speed_hz;
     if (::ioctl(impl_->fd, SPI_IOC_WR_MAX_SPEED_HZ, &speed) < 0) fail("set SPI speed");
     if (::ioctl(impl_->fd, SPI_IOC_WR_BITS_PER_WORD, &c.bits_per_word) < 0) fail("set SPI word size");
-    std::this_thread::sleep_for(std::chrono::milliseconds(c.reset_assert_ms));
-    impl_->drive(false);
-    std::this_thread::sleep_for(std::chrono::milliseconds(c.reset_release_wait_ms));
     impl_->opened = true;
     impl_->bump(&Statistics::open_count);
+    impl_->diagnostic(c.control_reset ? "opened; read TX=zeros; NRST released HIGH, no implicit reset" :
+                                      "opened; read TX=zeros; external reset, NRST not requested");
   } catch (...) { impl_->release(); throw; }
 }
 void LinuxSpiHal::close() noexcept {
@@ -276,32 +330,73 @@ int LinuxSpiHal::read(std::uint8_t* buffer, unsigned len, std::uint32_t& timesta
     return 0;
   }
   std::array<std::uint8_t, 4> header{};
-  std::vector<std::uint8_t> payload(impl_->cfg.read_window_bytes);
-  spi_ioc_transfer segments[2]{};
-  segments[0].rx_buf = reinterpret_cast<std::uintptr_t>(header.data());
-  segments[0].len = 4;
-  segments[1].rx_buf = reinterpret_cast<std::uintptr_t>(payload.data());
-  segments[1].len = static_cast<std::uint32_t>(payload.size());
-  for (auto& s : segments) {
-    s.speed_hz = impl_->cfg.max_speed_hz; s.bits_per_word = 8; s.cs_change = 0;
-  }
   const auto now = clockUs();
   try {
-    impl_->transfer(segments, 2, static_cast<unsigned>(4 + payload.size()));
-    auto h = detail::decodeHeader(header.data());
-    if (!h.well_formed) { impl_->bump(&Statistics::malformed_headers); return 0; }
-    // Validate before ANY copy. No follow-up ioctl can preserve this CS.
-    if (h.length > len || h.payloadLength() > payload.size()) {
+    if (impl_->cfg.read_mode == SpiReadMode::HeaderPeek) {
+      impl_->readBytes(header.data(), 4);
+      impl_->diagnostic("peek", header.data());
+      const auto first = detail::decodeHeader(header.data());
+      if (!first.well_formed || first.channel >= 6) {
+        impl_->bump(&Statistics::malformed_headers);
+        return 0;
+      }
+      if (first.length > len) {
+        impl_->bump(&Statistics::payload_too_large);
+        throw std::runtime_error("SHTP header exceeds caller receive capacity");
+      }
+      if (first.length == 4) {
+        std::memcpy(buffer, header.data(), 4);
+        timestamp = now;
+        impl_->bump(&Statistics::shtp_transfers_read);
+        impl_->bump(&Statistics::shtp_bytes_read, 4);
+        return 4;
+      }
+      // This is a NEW CS assertion, so the device repeats its header. Never
+      // append it as if it were a payload-only tail of the peek transaction.
+      impl_->waitReady(impl_->cfg.io_ready_timeout, "repeated SPI packet read");
+      std::vector<std::uint8_t> packet(first.length);
+      impl_->readBytes(packet.data(), static_cast<unsigned>(packet.size()));
+      impl_->diagnostic("packet", packet.data());
+      const auto repeated = detail::decodeHeader(packet.data());
+      if (!repeated.well_formed || repeated.channel != first.channel ||
+          repeated.length > packet.size() ||
+          (repeated.sequence != first.sequence && repeated.sequence !=
+              static_cast<std::uint8_t>(first.sequence + 1u))) {
+        impl_->bump(&Statistics::malformed_headers);
+        throw std::runtime_error("Invalid or changed repeated SHTP header after SPI peek");
+      }
+      // Use the repeated header's own length/sequence/continuation, not stale
+      // peek metadata. A shorter repeated length is allowed by the protocol.
+      std::memcpy(buffer, packet.data(), repeated.length);
+      timestamp = now;
+      impl_->bump(&Statistics::shtp_transfers_read);
+      impl_->bump(&Statistics::shtp_bytes_read, repeated.length);
+      return repeated.length;
+    }
+
+    // One contiguous full-duplex transfer removes the controller's internal
+    // header/payload segment boundary. Length remains fixed before the ioctl.
+    std::vector<std::uint8_t> packet(4 + impl_->cfg.read_window_bytes);
+    impl_->readBytes(packet.data(), static_cast<unsigned>(packet.size()));
+    impl_->diagnostic("fixed-window/one-transfer", packet.data());
+    const auto h = detail::decodeHeader(packet.data());
+    if (!h.well_formed || h.channel >= 6) {
+      impl_->bump(&Statistics::malformed_headers); return 0;
+    }
+    if (h.length > len || h.length > packet.size()) {
       impl_->bump(&Statistics::payload_too_large);
       throw std::runtime_error("SHTP payload exceeds configured SPI receive window; reset and increase read_window_bytes");
     }
-    std::memcpy(buffer, header.data(), 4);
-    std::memcpy(buffer + 4, payload.data(), h.payloadLength());
+    std::memcpy(buffer, packet.data(), h.length);
     timestamp = now;
     impl_->bump(&Statistics::shtp_transfers_read);
     impl_->bump(&Statistics::shtp_bytes_read, h.length);
     return h.length;
-  } catch (...) { impl_->bump(&Statistics::read_errors); throw; }
+  } catch (const std::exception& error) {
+    impl_->diagnostic(error.what());
+    impl_->bump(&Statistics::read_errors);
+    throw;
+  }
 }
 int LinuxSpiHal::write(const std::uint8_t* data, unsigned len) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -312,22 +407,30 @@ int LinuxSpiHal::write(const std::uint8_t* data, unsigned len) {
   segment.len = len; segment.speed_hz = impl_->cfg.max_speed_hz;
   segment.bits_per_word = 8; segment.cs_change = 0;
   try {
+    impl_->waitReady(impl_->cfg.io_ready_timeout, "SPI write");
     impl_->transfer(&segment, 1, len);
     impl_->bump(&Statistics::shtp_transfers_written);
     impl_->bump(&Statistics::shtp_bytes_written, len);
     std::this_thread::sleep_for(std::chrono::microseconds(impl_->cfg.write_guard_us));
     return static_cast<int>(len);
-  } catch (...) { impl_->bump(&Statistics::write_errors); throw; }
+  } catch (const std::exception& error) {
+    impl_->diagnostic(error.what());
+    impl_->bump(&Statistics::write_errors);
+    throw;
+  }
 }
 std::uint32_t LinuxSpiHal::getTimeUs() const noexcept { return clockUs(); }
 void LinuxSpiHal::reset() {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!impl_->opened) throw std::runtime_error("reset on closed LinuxSpiHal");
   impl_->drive(true);
+  impl_->diagnostic("NRST asserted LOW");
   std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_assert_ms));
   impl_->drive(false);
-  std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_release_wait_ms));
   impl_->bump(&Statistics::reset_count);
+  impl_->diagnostic("NRST released HIGH; waiting for HINTN LOW");
+  std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_release_wait_ms));
+  impl_->waitReady(impl_->cfg.boot_wait_timeout, "post-reset boot readiness");
 }
 PollResult LinuxSpiHal::poll(std::chrono::milliseconds timeout, unsigned max_messages) {
   if (timeout.count() < 0) throw std::invalid_argument("poll timeout must be nonnegative");

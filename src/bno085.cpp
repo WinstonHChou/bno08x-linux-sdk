@@ -471,12 +471,7 @@ class Bno085Impl : public std::enable_shared_from_this<Bno085Impl> {
 
   /// One service cycle: batch IRQs, then drain up to max_messages transfers.
   unsigned serviceOnce(std::chrono::milliseconds timeout) {
-    PollResult pr;
-    try {
-      pr = hal->poll(timeout, config.max_messages_per_service);
-    } catch (const std::exception&) {
-      return 0;
-    }
+    const PollResult pr = hal->poll(timeout, config.max_messages_per_service);
 
     if (!opened.load(std::memory_order_acquire)) return 0;
     std::lock_guard<SessionMutex> api_lock(sh2_mutex);
@@ -484,6 +479,7 @@ class Bno085Impl : public std::enable_shared_from_this<Bno085Impl> {
     while (drained < config.max_messages_per_service) {
       const std::uint64_t before = transfersServed();
       sh2_service();
+      bridge->rethrowPendingError();
       ++stats_service_cycles;
       if (transfersServed() == before) {
         break;  // nothing more pending
@@ -694,10 +690,10 @@ class Bno085Impl : public std::enable_shared_from_this<Bno085Impl> {
     throw Sh2Error(
         std::string("Bno085[") + config.name + "]: refused to issue " + what +
         " because the hub has never advertised (no reset-complete notification "
-        "on the EXEC channel). Commands are gated until startup completes. Check SPI mode 3 "
-        "(CPOL=1/CPHA=1), the clock, the HINTN pull-up and that PS0/PS1 are tied "
-        "HIGH; set Config::require_advert_before_commands = false to force the "
-        "command through anyway.",
+        "on the EXEC channel). Commands are gated until startup completes. Check "
+        "the selected transport's settings, wiring, protocol straps and reset sequence. "
+        "SPI and UART-SHTP use different straps; disabling the startup gate does "
+        "not repair a failed transport.",
         SH2_ERR_TIMEOUT);
   }
 };
@@ -807,12 +803,13 @@ void Bno085::open() {
     {
       std::lock_guard api(impl_->sh2_mutex);
       const int rc = sh2_open(impl_->bridge->hal(), &sh2AsyncCallback, impl_.get());
+      // Register ownership before rethrowing: successful sh2_open may have
+      // encountered a read error while waiting for its reset notification.
+      impl_->sh2_session.store(rc == SH2_OK, std::memory_order_release);
+      impl_->bridge->rethrowPendingError();
       if (rc != SH2_OK) {
         throw Sh2Error(std::string("sh2_open failed: ") + sh2StatusText(rc), rc);
       }
-      // From this point on the CEVA library owns our bridge, so any later throw
-      // must reach closeDevice() even though the device is not yet "open".
-      impl_->sh2_session.store(true, std::memory_order_release);
       sh2_setSensorCallback(&sh2SensorCallback, impl_.get());
     }
 
@@ -833,17 +830,18 @@ void Bno085::open() {
       throw Sh2Error(
           "Bno085[" + impl_->config.name +
           "]: startup notification did not arrive before the handshake deadline. "
-          "Typical causes are the wrong SPI mode (mode 3 is "
-          "required), a clock the part cannot meet, a floating HINTN, or PS0/PS1 "
-          "left floating instead of tied HIGH. Toggle NRST and power-cycle, or "
-          "set Config::require_advert_before_commands = false to try anyway.",
+          "No decoded EXEC reset-complete notification was received. Verify the "
+          "selected transport's settings, wiring, protocol straps and reset sequence. "
+          "For UART-SHTP, open the tty before external reset; SPI and UART use "
+          "different straps. Disabling the startup gate is not a transport fix.",
           SH2_ERR_TIMEOUT);
     }
 
     if (impl_->config.read_product_ids_on_open) {
       try {
         getProductIds();
-      } catch (const std::exception&) {
+      } catch (const std::exception& error) {
+        std::fprintf(stderr, "bno08x: optional startup product-ID query failed: %s\n", error.what());
         std::unique_lock<std::shared_mutex> lock(impl_->data_mutex);
         impl_->cached_ids.reset();
       }
@@ -935,6 +933,7 @@ bool Bno085::Config::isSaneInterval(ReportInterval interval) noexcept {
 }
 
 void Bno085::throwIfError(int code, const char* op, SensorId id) const {
+  if (impl_->bridge) impl_->bridge->rethrowPendingError();
   if (code == SH2_OK) {
     return;
   }
@@ -1114,6 +1113,7 @@ SensorConfig Bno085::getSensorConfig(SensorId id) const {
   {
     std::lock_guard api(impl_->sh2_mutex);
     const int rc = sh2_getSensorConfig(toRaw(id), &sc);
+    impl_->bridge->rethrowPendingError();
     if (rc != SH2_OK) {
       // Not fatal: fall back to the interval we last wrote for this sensor.
       std::lock_guard<std::mutex> lock(impl_->enabled_mutex);
@@ -1396,14 +1396,12 @@ bool Bno085::waitForReset(std::chrono::milliseconds timeout) {
     if (std::chrono::steady_clock::now() >= deadline) {
       return false;
     }
-    // Pump the transport ourselves in case the service thread has not started.
-    try {
-      impl_->hal->poll(std::chrono::milliseconds(2), 1u);
-      std::lock_guard api(impl_->sh2_mutex);
-      sh2_service();
-    } catch (const std::exception&) {
-      return false;
-    }
+    // Pump before the service thread starts. Preserve GPIO/SPI failures rather
+    // than misreporting them as an absent reset notification.
+    impl_->hal->poll(std::chrono::milliseconds(2), 1u);
+    std::lock_guard api(impl_->sh2_mutex);
+    sh2_service();
+    impl_->bridge->rethrowPendingError();
   }
 }
 
@@ -1464,9 +1462,7 @@ DynamicCalibrationConfig Bno085::dynamicCalibration() const {
   uint8_t mask = 0;
   std::lock_guard api(impl_->sh2_mutex);
   const int rc = sh2_getCalConfig(&mask);
-  if (rc != SH2_OK) {
-    throwIfError(rc, "getCalConfig");
-  }
+  throwIfError(rc, "getCalConfig");
   return DynamicCalibrationConfig::fromCalMask(mask);
 }
 
@@ -1556,9 +1552,7 @@ std::vector<std::uint32_t> Bno085::readFrs(std::uint16_t record_id) const {
   {
     std::lock_guard api(impl_->sh2_mutex);
     const int rc = sh2_getFrs(record_id, data.data(), &words);
-    if (rc != SH2_OK) {
-      throwIfError(rc, "getFrs");
-    }
+    throwIfError(rc, "getFrs");
   }
   if (words > data.size()) throw Sh2Error("FRS response exceeded capacity", SH2_ERR_IO);
   data.resize(words);
@@ -1594,9 +1588,7 @@ ProductIds Bno085::getProductIds() {
   {
     std::lock_guard api(impl_->sh2_mutex);
     const int rc = sh2_getProdIds(&ids);
-    if (rc != SH2_OK) {
-      throwIfError(rc, "getProdIds");
-    }
+    throwIfError(rc, "getProdIds");
   }
   ProductIds out;
   out.num_entries = std::min<std::uint8_t>(ids.numEntries,

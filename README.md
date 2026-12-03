@@ -1,6 +1,7 @@
 # bno08x-linux-sdk
 
-C++17 Linux SPI SDK and separate pybind11 bindings for the **BNO080/BNO085/BNO08x
+C++17 Linux SPI SDK, an experimental standard UART-SHTP backend, and separate
+pybind11 bindings for the **BNO080/BNO085/BNO08x
 sensor hub**, built on the official [CEVA SH-2 driver](https://github.com/ceva-dsp/sh2)
 (**v1.4.0**). The native `libbno08x_sdk` has no Python dependency.
 
@@ -15,15 +16,18 @@ Two important limitations remain:
   instance. Separate processes are needed for simultaneous sensors. The router
   and session lease prevent cross-object corruption; they do not make upstream
   multi-instance.
-* **Fixed-window SPI receive.** Spidev cannot examine a received header and change
-  a later segment's length inside the same ioctl. The HAL uses a configurable
-  fixed payload window, not a dynamically sized continuous-CS transaction.
-  Excess clocks and HINTN/transaction timing require validation on your hardware.
-  Oversized packets fail explicitly; there is no unsafe follow-up tail copy.
+* **SPI receive still needs physical validation.** The default reads a 4-byte
+  header, releases CS, waits for HINTN LOW, then repeats the read for the
+  advertised packet length, including its repeated header. This follows the
+  partial-read mechanism in BNO08x datasheet §1.3.1, but is not a dynamically
+  sized continuous-CS transaction. Fixed-window receive is selectable.
+  Both strategies are bounded to 1024-byte inbound transfers and need target
+  acceptance testing. PS0/WAKE control is not implemented.
 
 ## Contents
 
 * [Hardware and wiring](#hardware-and-wiring)
+* [Standard UART-SHTP foundation](docs/UART_SHTP.md)
 * [Build and install](#build-and-install)
 * [C++ API](#c-api)
 * [Python API](#python-api)
@@ -98,6 +102,23 @@ Enable SPI with `sudo raspi-config nonint do_spi 0`. A conventional Pi 4 setup:
 
 `LinuxSpiHal::raspberryPiConfig()` selects `/dev/spidev0.0` and offsets 17/27.
 On Pi 5 and newer kernels, verify the GPIO chip rather than assuming chip 0.
+
+## Standard UART-SHTP foundation
+
+SPI implementation/defaults are retained. A separate **`LinuxUartHal`** now
+implements bounded standard UART-SHTP framing and raw Linux tty I/O; this is
+**not 115200-baud UART-RVC**. It uses 3 Mbaud/8N1, escaped frames, paced host TX,
+and fresh BSQ/BSN write permission with advertised timeout handling.
+
+The first stage is **external-reset only** and has **no physical UART acceptance
+yet**. Open the tty before resetting the sensor; do not reuse the SPI wiring or
+assume a Jetson UART node/pinmux. See **[UART structure, requirements and
+examples](docs/UART_SHTP.md)** before changing hardware. Native example:
+`cpp_uart_imu --tty /dev/YOUR_UART`; Python factory: `create_uart_device(uart, cfg)`.
+For the captured firmware that omits UART-timeout metadata, an explicit
+`--allow-missing-bsn-timeout` compatibility option uses fresh BSNs and immediate
+write submission; strict mode remains the default. Its unknown expiry and
+physical timing caveats are documented in the UART guide.
 
 ## Build and install
 
@@ -314,17 +335,86 @@ does not demonstrate flash persistence or calibration quality.
   returns. No hard upper bound on total teardown is promised for those cases.
 * The startup advertisement gate supplements deadlines; it is not a timeout.
   `advert_timeout` defaults to 1500 ms. Optional recovery adds a bounded
-  reinitialize, reset pulse and a second wait. Turning the gate off does not
+  reset pulse and a second wait. Turning the gate off does not
   disable ownership, cancellation or command deadlines.
 
 ### SPI receive and polling
 
-`LinuxSpiHalConfig::read_window_bytes` defaults to **1020 payload bytes**.
-Each receive uses one `SPI_IOC_MESSAGE` with a 4-byte header segment and that
-fixed window, keeping CS asserted between segments. The advertised length is
-validated before any payload copy. If the payload does not fit, the transfer
-fails rather than reading/copying beyond the allocation. Changing the window
-changes clock traffic; it is not an adaptive protocol guarantee.
+`LinuxSpiHalConfig::read_mode` defaults to **`SpiReadMode::HeaderPeek`**:
+
+1. With HINTN LOW, clock a 4-byte header in one `SPI_IOC_MESSAGE(1)`.
+2. Release CS and wait for HINTN LOW again, bounded by `io_ready_timeout`
+   (default **125 ms**, configurable 0..1000 ms).
+3. Clock the advertised number of bytes in a new transaction, **including the
+   repeated header**, not just a payload-only tail. Validate its channel,
+   sequence and length before copying into the caller's buffer. Preserve its
+   own continuation/sequence metadata; a shorter repeated length is supported.
+
+This implements the datasheet's header-peek/repeat approach without adopting
+Pika Spark's older SH-2 fork or changing the official v1.4.0 HAL ABI. It does
+**not** meet a strict dynamic-length/continuous-CS requirement.
+
+`SpiReadMode::FixedWindow` clocks the entire receive window in **one contiguous
+full-duplex `SPI_IOC_MESSAGE(1)` transfer**, with no header/payload segment
+boundary. Earlier bring-up builds used two segments in one message. The new
+trace is labelled `fixed-window/one-transfer` so these builds are distinguishable.
+Its `read_window_bytes` defaults to **1020 payload bytes**, clocked even for
+short packets. It validates lengths before copying and rejects oversized
+packets. That window setting does not limit HeaderPeek reads; caller capacity
+and the SDK's 1024-byte inbound-transfer limit do. Neither mode permits an
+unbounded allocation based on bytes received from the bus.
+
+Both modes use explicit zero-filled TX buffers and separate RX storage, rather
+than null-TX/RX-only requests. This matches the reference driver's full-duplex
+TX/RX direction without relying on RX-only controller behavior. Linux
+specifies zero output for null TX too; this is a controller-path compatibility
+comparison, not a proven explanation of the observed startup failures. The
+opening diagnostic includes `read TX=zeros` to identify the updated build.
+
+Writes also wait for HINTN LOW using `io_ready_timeout`; timeout raises an error
+without sending the command. The HAL does **not** drive PS0/WAKE. Tie PS0/PS1 HIGH
+for SPI boot, but do not assume a permanently HIGH PS0 can wake a sleeping
+sensor. Host-initiated contact while asleep needs an external wake mechanism.
+
+`verbose_bring_up=true` logs raw peek/packet headers, reset actions and transport
+errors to stderr, capped at 32 lines plus one suppression notice per open.
+HAL callback exceptions are retained at the C boundary and rethrown afterwards
+with their original type/message. Python system errors expose `OSError.errno`.
+Manual service/poll failures are no longer silently converted into no data.
+
+### Reset ownership and bring-up comparison
+
+`LinuxSpiHal::open()` acquires resources but **does not pulse NRST**. When
+`control_reset=true` (default), it initially requests NRST HIGH; the default
+`Bno085::Config::hardware_reset_on_open=true` then performs one startup reset.
+`reset()` waits for HINTN LOW using `boot_wait_timeout` (default 2 seconds), in
+addition to the configured low pulse and post-release grace period. HINTN alone
+is readiness, not proof that SH-2's EXEC reset-complete packet was received.
+
+For externally/manual-reset hardware, set **all three**:
+
+```cpp
+spi.control_reset = false;                 // NRST never requested/driven
+cfg.hardware_reset_on_open = false;
+cfg.reset_recovery_on_open = false;
+```
+
+Calling `reset()` when `control_reset=false` throws rather than pretending to
+reset the device. Merely disabling `hardware_reset_on_open` still acquires NRST
+HIGH unless `control_reset` is also false.
+
+For the Orin Nano pin mapping identified in the bring-up session:
+
+```bash
+"$HOME/bno08x-build-native/examples/cpp_basic_imu" \
+  --spidev /dev/spidev0.0 --gpio /dev/gpiochip0 \
+  --hintn 105 --nrst 106 --speed 500000 --hz 100 --seconds 10
+```
+
+The example enables bounded diagnostics. Add `--fixed-window` for a receive
+strategy comparison, or `--external-reset` to leave NRST entirely untouched.
+Reset externally before starting the latter. Power off before disconnecting or
+rewiring; never ground RST/CS while a host output is actively driving it.
 
 `poll(timeout_ms,max_messages)` drains available GPIO edge events and checks
 already-low HINTN without waiting for a new edge. Long waits are sliced for
@@ -355,7 +445,9 @@ Coverage includes report/Euler conversion, real CEVA fragmentation/reassembly,
 inactive-session commands, silent hubs, zero-progress writes, malicious FRS
 responses, truncated reports, callback exceptions/reentrancy/destruction,
 reinitialize/cache invalidation, GPIO-v1 acquisition failure rollback, bounded
-SPI reads, and Python lifecycle/ownership/indexing regressions. Python hang
+SPI reads, repeated-header bounds/channel-zero traffic, readiness timeouts,
+explicit reset ownership, preserved transport exceptions, and Python
+lifecycle/ownership/indexing regressions. Python hang
 regressions run in subprocesses with external timeouts. Native CTest targets
 also have external timeouts. Tests are hardware-free; pytest is a separate
 Python test dependency.
@@ -364,7 +456,8 @@ Remaining **hardware acceptance requirements**:
 
 1. Confirm board pinmux, offsets, pull-up, NRST polarity/pulse and SPI mode.
 2. Capture CS/SCLK/MOSI/MISO/HINTN during startup, short/long receives and writes.
-   Establish whether the fixed-window overclocking and handshake are valid.
+   Validate header-peek/repeated-header framing, readiness, reset sequencing,
+   and (if selected) fixed-window excess clocks.
 3. Measure report counts, sequence gaps, CPU load and worst-case latency at
    requested rates, including 1 kHz GIRV and mixed sensor streams.
 4. Exercise brown-outs, unplug/IRQ-stuck conditions and shutdown during traffic.

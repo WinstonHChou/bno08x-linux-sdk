@@ -1,8 +1,13 @@
 #include <bno08x/bno085.hpp>
 #include <bno08x/mock_hal.hpp>
+#include <bno08x/linux_uart_hal.hpp>
 #include <cmath>
 #include <memory>
 int main() {
+  bno08x::LinuxUartHalConfig uart;
+  uart.device_path = "/dev/not-opened-by-this-smoke-test";
+  bno08x::LinuxUartHal serial(uart);
+  if (serial.isOpen()) return 3;
   bno08x::Bno085::Config config;
   config.use_internal_service_thread = false;
   config.hardware_reset_on_open = false;

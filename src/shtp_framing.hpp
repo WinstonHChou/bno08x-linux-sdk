@@ -32,7 +32,7 @@ namespace detail {
 struct ShtpHeader {
   std::uint16_t length{0};       ///< total transfer length including the header
   bool continuation{false};      ///< true when this is not the first fragment
-  std::uint8_t channel{0};       ///< SHTP channel (1..7)
+  std::uint8_t channel{0};       ///< SHTP channel (0..7; BNO08x uses 0..5)
   std::uint8_t sequence{0};      ///< per-channel sequence number
   bool well_formed{false};       ///< false when the bytes cannot describe a transfer
 

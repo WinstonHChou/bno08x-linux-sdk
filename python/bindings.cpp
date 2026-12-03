@@ -25,6 +25,7 @@
 #include <bno08x/bno085.hpp>
 #include <bno08x/hal_interface.hpp>
 #include <bno08x/linux_spi_hal.hpp>
+#include <bno08x/linux_uart_hal.hpp>
 #include <bno08x/mock_hal.hpp>
 #include <bno08x/types.hpp>
 
@@ -232,10 +233,13 @@ PYBIND11_MODULE(bno08x_sdk, m) {
     } catch (const Sh2Error& e) {
       PyErr_SetString(sh2_error.ptr(), e.what());
     } catch (const std::system_error& e) {
-      const std::string msg =
-          std::string(e.what()) + " (errno " + std::to_string(e.code().value()) + ": " +
-          std::strerror(e.code().value()) + ")";
-      PyErr_SetString(PyExc_OSError, msg.c_str());
+      // Construct OSError(errno, message), not OSError(message), so Python
+      // callers can inspect .errno as well as the original transport context.
+      PyObject* error = PyObject_CallFunction(PyExc_OSError, "is", e.code().value(), e.what());
+      if (error != nullptr) {
+        PyErr_SetObject(PyExc_OSError, error);
+        Py_DECREF(error);
+      }
     }
     // Other exception types are left to pybind11's standard translators,
     // notably builtin_exception (IndexError/TypeError) and error_already_set.
@@ -588,6 +592,10 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       .def("to_cal_mask", &DynamicCalibrationConfig::toCalMask)
       .def_static("from_cal_mask", &DynamicCalibrationConfig::fromCalMask);
 
+  py::enum_<SpiReadMode>(m, "SpiReadMode")
+      .value("HeaderPeek", SpiReadMode::HeaderPeek)
+      .value("FixedWindow", SpiReadMode::FixedWindow);
+
   py::class_<LinuxSpiHalConfig>(m, "LinuxSpiHalConfig",
                                 "Parameters of the spidev + libgpiod transport.")
       .def(py::init<>())
@@ -598,13 +606,18 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       .def_readwrite("hintn_line_name", &LinuxSpiHalConfig::hintn_line_name)
       .def_readwrite("nrst_line_name", &LinuxSpiHalConfig::nrst_line_name)
       .def_readwrite("max_speed_hz", &LinuxSpiHalConfig::max_speed_hz)
+      .def_readwrite("read_mode", &LinuxSpiHalConfig::read_mode)
       .def_readwrite("read_window_bytes", &LinuxSpiHalConfig::read_window_bytes)
+      .def_property("io_ready_timeout_ms",
+                    [](const LinuxSpiHalConfig& c) { return c.io_ready_timeout.count(); },
+                    [](LinuxSpiHalConfig& c, int ms) { c.io_ready_timeout = std::chrono::milliseconds(ms); })
       .def_readwrite("spi_mode", &LinuxSpiHalConfig::spi_mode)
       .def_readwrite("allow_non_mode3", &LinuxSpiHalConfig::allow_non_mode3)
       .def_readwrite("bits_per_word", &LinuxSpiHalConfig::bits_per_word)
       .def_readwrite("lsb_first", &LinuxSpiHalConfig::lsb_first)
       .def_readwrite("gpio_consumer", &LinuxSpiHalConfig::gpio_consumer)
       .def_readwrite("hintn_debounce_us", &LinuxSpiHalConfig::hintn_debounce_us)
+      .def_readwrite("control_reset", &LinuxSpiHalConfig::control_reset)
       .def_readwrite("reset_open_drain", &LinuxSpiHalConfig::reset_open_drain)
       .def_readwrite("reset_assert_ms", &LinuxSpiHalConfig::reset_assert_ms)
       .def_readwrite("reset_release_wait_ms", &LinuxSpiHalConfig::reset_release_wait_ms)
@@ -665,6 +678,35 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       .def("last_errno", &LinuxSpiHal::lastErrno)
       .def("__repr__", [](const LinuxSpiHal& h) { return "LinuxSpiHal(" + h.describe() + ")"; });
 
+  py::class_<LinuxUartHalConfig>(m, "LinuxUartHalConfig", "Experimental standard UART-SHTP configuration (not RVC).")
+      .def(py::init<>())
+      .def_readwrite("device_path", &LinuxUartHalConfig::device_path)
+      .def_readwrite("baud_rate", &LinuxUartHalConfig::baud_rate)
+      .def_readwrite("inter_byte_delay_us", &LinuxUartHalConfig::inter_byte_delay_us)
+      .def_readwrite("max_queued_transfers", &LinuxUartHalConfig::max_queued_transfers)
+      .def_readwrite("allow_missing_bsn_timeout", &LinuxUartHalConfig::allow_missing_bsn_timeout)
+      .def_readwrite("exclusive", &LinuxUartHalConfig::exclusive)
+      .def_readwrite("verbose_bring_up", &LinuxUartHalConfig::verbose_bring_up)
+      .def_property("write_timeout_ms",
+          [](const LinuxUartHalConfig& c) { return c.write_timeout.count(); },
+          [](LinuxUartHalConfig& c, int ms) { c.write_timeout = std::chrono::milliseconds(ms); })
+      .def_property("bsn_validity_override_ms",
+          [](const LinuxUartHalConfig& c) { return c.bsn_validity_override.count(); },
+          [](LinuxUartHalConfig& c, int ms) { c.bsn_validity_override = std::chrono::milliseconds(ms); })
+      .def("validate", &LinuxUartHalConfig::validate);
+
+  py::class_<LinuxUartHal, HalInterface>(m, "LinuxUartHal", "Raw tty standard UART-SHTP; external reset only.")
+      .def(py::init<LinuxUartHalConfig>(), py::arg("config"))
+      .def("statistics", [](LinuxUartHal& h) { return without_gil([&] { return h.statistics(); }); })
+      .def("reset_statistics", &LinuxUartHal::resetStatistics, py::call_guard<py::gil_scoped_release>())
+      .def("data_ready", [](LinuxUartHal& h) { return without_gil([&] { return h.dataReady(); }); })
+      .def("is_open", [](LinuxUartHal& h) { return without_gil([&] { return h.isOpen(); }); })
+      .def("describe", [](LinuxUartHal& h) { return without_gil([&] { return h.describe(); }); })
+      .def("last_errno", &LinuxUartHal::lastErrno)
+      .def("__repr__", [](LinuxUartHal& h) {
+        return "LinuxUartHal(" + without_gil([&] { return h.describe(); }) + ")";
+      });
+
   py::class_<MockHal::Config> mock_cfg(m, "MockHalConfig",
                                        "Knobs for the hardware-free transport.");
   mock_cfg.def(py::init<>())
@@ -714,6 +756,7 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       .def("written_transfers", &MockHal::writtenTransfers)
       .def("raise_irq", &MockHal::raiseIrq, py::arg("events") = 1u)
       .def("set_data_ready", &MockHal::setDataReady, py::arg("ready"))
+      .def("set_next_read_throws", &MockHal::setNextReadThrows, py::arg("enabled"))
       .def("reset_count", &MockHal::resetCount)
       .def("__repr__", [](const MockHal& h) { return "MockHal(" + h.describe() + ")"; });
 
@@ -1236,6 +1279,13 @@ PYBIND11_MODULE(bno08x_sdk, m) {
       py::arg("spi_config"), py::arg("config") = Bno085::Config(),
       py::return_value_policy::take_ownership,
       "Build the transport and the device in one call (does not open them).");
+
+  m.def("create_uart_device", [](const LinuxUartHalConfig& uart, const Bno085::Config& config) {
+    if (config.hardware_reset_on_open || config.reset_recovery_on_open)
+      throw std::invalid_argument("UART foundation requires hardware_reset_on_open=false and reset_recovery_on_open=false (external reset only)");
+    return PythonDevice(track(new Bno085(std::make_unique<LinuxUartHal>(uart), config)));
+  }, py::arg("uart_config"), py::arg("config"),
+     "Construct an external-reset UART-SHTP device; pre-open transport before resetting the hub.");
 
   m.def("session_state", []() {
     Sh2Session& s = Sh2Session::instance();

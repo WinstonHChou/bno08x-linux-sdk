@@ -109,7 +109,8 @@ int HalBridge::callOpen() {
     transport_->open();
     opened_.store(true, std::memory_order_release);
     return SH2_OK;
-  } catch (const std::exception&) {
+  } catch (...) {
+    captureException();
     opened_.store(false, std::memory_order_release);
     return SH2_ERR_IO;
   }
@@ -135,7 +136,8 @@ int HalBridge::callRead(std::uint8_t* buffer, unsigned len, std::uint32_t* times
       *timestamp_us = ts;
     }
     return n;
-  } catch (const std::exception&) {
+  } catch (...) {
+    captureException();
     return kHalException;
   }
 }
@@ -146,9 +148,24 @@ int HalBridge::callWrite(const std::uint8_t* buffer, unsigned len) {
   }
   try {
     return transport_->write(buffer, len);
-  } catch (const std::exception&) {
+  } catch (...) {
+    captureException();
     return kHalException;
   }
+}
+
+void HalBridge::captureException() noexcept {
+  std::lock_guard<std::mutex> lock(error_mutex_);
+  if (!pending_error_) pending_error_ = std::current_exception();
+}
+
+void HalBridge::rethrowPendingError() {
+  std::exception_ptr error;
+  {
+    std::lock_guard<std::mutex> lock(error_mutex_);
+    error.swap(pending_error_);
+  }
+  if (error) std::rethrow_exception(error);
 }
 
 std::uint32_t HalBridge::callGetTimeUs() const noexcept {

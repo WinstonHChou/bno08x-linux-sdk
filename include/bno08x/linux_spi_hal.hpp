@@ -2,15 +2,17 @@
  * bno08x/linux_spi_hal.hpp - Linux SPI transport for the BNO08x, built on
  * spidev (SPI_IOC_MESSAGE) and libgpiod.
  *
- * Wiring assumptions (PS0/PS1 tied high, i.e. SPI boot mode) reduce the whole
- * interface to a 4-wire SPI link plus exactly two GPIO lines:
+ * Wiring assumptions (PS0/PS1 high for SPI boot mode) use a 4-wire SPI link
+ * plus HINTN and, optionally, a host-controlled NRST line:
  *
  *   HINTN  active-low interrupt input, internal pull-up configured by the SDK
  *   NRST   active-low system reset output
  *
- * Chip select is held asserted across the 4-byte SHTP header read *and* the
- * variable-length payload read by issuing them as two segments of a single
- * SPI_IOC_MESSAGE with cs_change == 0 on the final segment.
+ * By default, read a 4-byte header, release CS, wait for HINTN, then repeat
+ * the read for the advertised length (including its repeated header), as
+ * documented in BNO08x datasheet section 1.3.1. Fixed-window continuous-CS
+ * receive remains available for comparison. PS0/WAKE is not driven by this HAL;
+ * writes require HINTN LOW and fail with a bounded timeout if it stays HIGH.
  *
  * The implementation is source-compatible with libgpiod v1.5/v1.6 and v2.x;
  * the version shim lives in the translation unit so no libgpiod symbol appears
@@ -32,6 +34,9 @@
 #include <string>
 
 namespace bno08x {
+
+/// Physical SPI receive transaction strategy (both require target validation).
+enum class SpiReadMode { HeaderPeek, FixedWindow };
 
 /**
  * @brief Construction parameters for LinuxSpiHal.
@@ -64,12 +69,17 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// integrity on jumper wires makes > 3 MHz unreliable, so the SDK refuses it.
   std::uint32_t max_speed_hz{2000000};
 
-  /// Fixed payload clocks in the second segment of one SPI_IOC_MESSAGE.
-  /// spidev cannot change a queued segment after receiving the header. Larger
-  /// advertised payloads fail safely; no second CS assertion attempts a tail.
-  /// The default accepts all supported inbound frames. Smaller windows trade
-  /// maximum frame size for latency and require hardware/protocol validation.
+  /// HeaderPeek uses two separate, length-sized transactions, not a tail read.
+  SpiReadMode read_mode{SpiReadMode::HeaderPeek};
+
+  /// FixedWindow only: payload clocks after the header in one contiguous
+  /// full-duplex SPI transfer (4 + read_window_bytes total clocks in bytes).
+  /// Advertised payloads beyond this window fail before copying.
   unsigned read_window_bytes{1020};
+
+  /// Maximum HINTN wait before a write or the repeated packet read. No WAKE
+  /// GPIO is driven; a sleeping sensor may need an external wake mechanism.
+  std::chrono::milliseconds io_ready_timeout{125};
 
   /// SPI mode 0..3.  The BNO08x requires mode 3 (CPOL=1, CPHA=1); values other
   /// than 3 are accepted only when @c allow_non_mode3 is set, and then only for
@@ -90,8 +100,12 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// software-independent debouncing (hardware debounce is preferred).
   std::uint32_t hintn_debounce_us{0};
 
-  /// Drive strength of NRST when released.  Push-pull is correct whenever the
-  /// reset line is not shared with another device.
+  /// When false, NRST is never requested or driven; reset() throws. Also set
+  /// Bno085::Config hardware_reset_on_open and reset_recovery_on_open false
+  /// when an external circuit/person owns reset.
+  bool control_reset{true};
+
+  /// NRST output drive mode (not a drive-strength setting).
   bool reset_open_drain{false};
 
   /// How long NRST is held asserted, in milliseconds.  Must be >= 18 ms.
@@ -100,8 +114,8 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// Grace period after releasing NRST before the hub is polled again.
   std::uint32_t reset_release_wait_ms{60};
 
-  /// Maximum time to wait for the hub to assert HINTN after a reset, which is
-  /// the SH-2 boot-complete indication.
+  /// Maximum HINTN wait after reset(). HINTN readiness alone is not decoded
+  /// SH-2 reset completion; Bno085 separately waits for the EXEC notification.
   std::chrono::milliseconds boot_wait_timeout{2000};
 
   /// Idle sleep inside read() when no transfer is pending, in microseconds.
@@ -121,7 +135,8 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// added by the SDK).
   std::string device_open_hint;
 
-  /// Emit one diagnostic line per recovered transfer condition (to stderr).
+  /// Log reset, raw headers and transfer errors to stderr; capped at 32 lines
+  /// plus a suppression notice per open() session.
   bool verbose_bring_up{false};
 
   /// Compile-time ceiling imposed by the build (BNO08X_MAX_SPI_SPEED_HZ).
@@ -173,6 +188,8 @@ class BNO08X_API LinuxSpiHal final : public HalInterface {
   const Config& config() const noexcept;
 
   // ---- HalInterface -------------------------------------------------------
+  /// Acquire resources; do not pulse reset. NRST is initially HIGH when owned.
+  /// Bno085::Config::hardware_reset_on_open owns the startup reset decision.
   void open() override;
   void close() noexcept override;
   bool isOpen() const noexcept override;

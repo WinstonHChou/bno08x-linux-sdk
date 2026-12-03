@@ -33,7 +33,8 @@ ShtpHeader decodeHeader(const std::uint8_t bytes[shtp::kHeaderLength]) noexcept 
   h.channel = bytes[2];
   h.sequence = bytes[3];
 
-  const bool channel_ok = (h.channel > 0u) && (h.channel < 8u);
+  // Channel 0 carries valid SHTP control/advertisement traffic.
+  const bool channel_ok = h.channel < 8u;
   h.well_formed = channel_ok && isSaneLength(h.length) &&
                   (!h.continuation || h.length >= shtp::kHeaderLength);
   return h;

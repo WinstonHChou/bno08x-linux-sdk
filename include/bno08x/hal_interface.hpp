@@ -50,7 +50,8 @@ inline constexpr unsigned kMaxPayloadOut = 128;
  * @brief Outcome of a HAL::poll() batching call.
  */
 struct BNO08X_API PollResult {
-  /// Number of HINTN edge events observed (each one terminates an SHTP transfer).
+  /// Readiness events: HINTN edges for GPIO transports, tty readability for
+  /// UART (at most one per poll). This is not a decoded report count.
   unsigned events{0};
   /// True if @c timeout elapsed before @c max_messages events were seen.
   bool timed_out{false};
@@ -123,15 +124,17 @@ class BNO08X_API HalInterface {
   virtual std::uint32_t getTimeUs() const noexcept = 0;
 
   /**
-   * @brief Pulse the NRST line to put the hub through a full power-on reset.
+   * @brief Request the transport's reset mechanism, if supported.
    *
-   * Must block until the hub has re-advertised itself, i.e. until the first
-   * HINTN assertion that follows the boot ROM starting the application.
+   * Linux SPI pulses NRST and waits for HINTN readiness, not decoded reset
+   * completion. The initial UART-SHTP backend requires external reset and
+   * throws here; disable Bno085 startup/recovery hardware reset for that HAL.
    */
   virtual void reset() = 0;
 
   /**
-   * @brief Wait for up to @p max_messages HINTN edges, with a global timeout.
+   * @brief Wait for transport readiness, with a global timeout and event cap.
+   * GPIO transports report HINTN edges; UART reports tty readability.
    *
    * This is the batching primitive the service loop uses to drain bursts
    * (up to 1 kHz) without busy-waiting.  It must return as soon as an event

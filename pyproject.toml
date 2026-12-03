@@ -88,6 +88,7 @@ sdist.include = [
     "src/**",
     "python/**",
     "examples/**",
+    "docs/**",
     "udev/**",
     "tests/**",
     "third_party/**",
@@ -99,8 +100,9 @@ sdist.include = [
     # Negate cache matches here as well, including pre-existing tracked files.
     "!**/__pycache__/**",
     "!**/*.pyc",
+    "!**/pi-session-*.html",
 ]
-sdist.exclude = ["build/**", "build-*/**", ".git/**", "**/__pycache__/**", "**/*.pyc"]
+sdist.exclude = ["build/**", "build-*/**", ".git/**", "**/__pycache__/**", "**/*.pyc", "**/pi-session-*.html"]
 
 # Every option that must stay off for a lean wheel.
 [tool.scikit-build.cmake.define]

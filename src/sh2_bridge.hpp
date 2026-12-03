@@ -44,7 +44,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <exception>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -91,7 +93,14 @@ class HalBridge {
   int callWrite(const std::uint8_t* buffer, unsigned len);
   std::uint32_t callGetTimeUs() const noexcept;
 
+  /// Rethrow the first callback failure only after returning from CEVA's C
+  /// frames. Consumes the error so a later successful operation is not poisoned.
+  void rethrowPendingError();
+
  private:
+  void captureException() noexcept;
+  std::mutex error_mutex_;
+  std::exception_ptr pending_error_;
   sh2_Hal_t hal_{};
   HalInterface* transport_;
   std::string label_;

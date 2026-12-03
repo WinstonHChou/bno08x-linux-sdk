@@ -42,6 +42,8 @@ struct Options {
   double hz = 100.0;
   double seconds = 20.0;
   bool gyro_integrated_rv = false;
+  bool external_reset = false;
+  bool fixed_window = false;
   bool verbose_stats = true;
 };
 
@@ -55,6 +57,8 @@ void usage(const char* argv0) {
       << "  --speed HZ           SPI clock in Hz          (default 2000000, max 3000000)\n"
       << "  --hz N               report rate in Hz        (default 100)\n"
       << "  --seconds N          run duration             (default 20)\n"
+      << "  --external-reset     do not request/drive NRST; reset externally before starting\n"
+      << "  --fixed-window       compare 1024-byte single-transfer receive\n"
       << "  --girv               use the 1 kHz gyro-integrated RV instead\n"
       << "  --quiet              suppress the final statistics table\n"
       << "  --help               show this text\n";
@@ -113,6 +117,10 @@ bool parseArgs(int argc, char** argv, Options& o) {
       if (!nextDouble(o.hz)) return false;
     } else if (arg == "--seconds") {
       if (!nextDouble(o.seconds)) return false;
+    } else if (arg == "--external-reset") {
+      o.external_reset = true;
+    } else if (arg == "--fixed-window") {
+      o.fixed_window = true;
     } else if (arg == "--girv") {
       o.gyro_integrated_rv = true;
     } else if (arg == "--quiet") {
@@ -146,7 +154,7 @@ void printSample(const bno08x::Bno085& dev, std::uint64_t& sample) {
   }
   if (a) {
     std::cout << "acc=[" << std::setw(8) << a->value.x << ", " << std::setw(8) << a->value.y
-              << ", " << std::setw(8) << a->value.z << "]g  ";
+              << ", " << std::setw(8) << a->value.z << "]m/s^2  ";
   }
   if (g) {
     std::cout << "gyr=[" << std::setw(8) << g->value.x << ", " << std::setw(8) << g->value.y
@@ -179,9 +187,14 @@ int main(int argc, char** argv) {
   spi.nrst_line_offset = opt.nrst;
   spi.max_speed_hz = opt.speed_hz;
   spi.verbose_bring_up = true;
+  spi.control_reset = !opt.external_reset;
+  spi.read_mode = opt.fixed_window ? bno08x::SpiReadMode::FixedWindow :
+                                     bno08x::SpiReadMode::HeaderPeek;
 
   bno08x::Bno085::Config cfg;
   cfg.name = "cpp_basic_imu";
+  cfg.hardware_reset_on_open = !opt.external_reset;
+  cfg.reset_recovery_on_open = !opt.external_reset;
   cfg.enable_default_stream_set = false;
   cfg.default_report_interval = interval;
   cfg.use_internal_service_thread = true;
@@ -212,6 +225,8 @@ int main(int argc, char** argv) {
   std::cout << "  transport : " << spi.spidev_path << " @ " << spi.max_speed_hz
             << " Hz (SPI mode 3), " << spi.gpio_chip_path << " HINTN=" << spi.hintn_line_offset
             << " NRST=" << spi.nrst_line_offset << '\n';
+  std::cout << "  receive   : " << (opt.fixed_window ? "fixed-window/one-transfer" : "header-peek/repeated packet")
+            << ", reset=" << (opt.external_reset ? "external (NRST untouched)" : "SDK-controlled") << '\n';
   std::cout << "  rate      : " << opt.hz << " Hz  (" << interval.count() << " us)\n\n";
 
   bno08x::Bno085 dev(std::make_unique<bno08x::LinuxSpiHal>(spi), std::move(cfg));

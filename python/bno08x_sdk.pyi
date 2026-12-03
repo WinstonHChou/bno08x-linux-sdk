@@ -379,6 +379,10 @@ class ProductIds:
 # Transports
 # -----------------------------------------------------------------------------
 
+class SpiReadMode(Enum):
+    HeaderPeek = 0
+    FixedWindow = 1
+
 class LinuxSpiHalConfig:
     spidev_path: str
     gpio_chip_path: str
@@ -387,13 +391,16 @@ class LinuxSpiHalConfig:
     hintn_line_name: str
     nrst_line_name: str
     max_speed_hz: int
+    read_mode: SpiReadMode
     read_window_bytes: int
+    io_ready_timeout_ms: int
     spi_mode: int
     allow_non_mode3: bool
     bits_per_word: int
     lsb_first: bool
     gpio_consumer: str
     hintn_debounce_us: int
+    control_reset: bool
     reset_open_drain: bool
     reset_assert_ms: int
     reset_release_wait_ms: int
@@ -409,6 +416,19 @@ class LinuxSpiHalConfig:
     def raspberry_pi() -> "LinuxSpiHalConfig": ...
     def validate(self) -> Tuple[bool, str, bool]: ...
 
+class LinuxUartHalConfig:
+    device_path: str
+    baud_rate: int
+    inter_byte_delay_us: int
+    max_queued_transfers: int
+    write_timeout_ms: int
+    bsn_validity_override_ms: int
+    allow_missing_bsn_timeout: bool
+    exclusive: bool
+    verbose_bring_up: bool
+    def __init__(self) -> None: ...
+    def validate(self) -> None: ...
+
 class HalInterface:
     def open(self) -> None: ...
     def close(self) -> None: ...
@@ -422,6 +442,12 @@ class HalInterface:
 
 class LinuxSpiHal(HalInterface):
     def __init__(self, config: LinuxSpiHalConfig) -> None: ...
+    def statistics(self) -> Statistics: ...
+    def reset_statistics(self) -> None: ...
+    def last_errno(self) -> int: ...
+
+class LinuxUartHal(HalInterface):
+    def __init__(self, config: LinuxUartHalConfig) -> None: ...
     def statistics(self) -> Statistics: ...
     def reset_statistics(self) -> None: ...
     def last_errno(self) -> int: ...
@@ -451,6 +477,7 @@ class MockHal(HalInterface):
     def written_transfers(self) -> List[List[int]]: ...
     def raise_irq(self, events: int = 1) -> None: ...
     def set_data_ready(self, ready: bool) -> None: ...
+    def set_next_read_throws(self, enabled: bool) -> None: ...
     def reset_count(self) -> int: ...
 
 # -----------------------------------------------------------------------------
@@ -625,6 +652,10 @@ def open_device(
     spi_config: LinuxSpiHalConfig, config: Bno085Config = ...
 ) -> Bno085:
     """Build the transport, open the hub and return a device ready to stream."""
+def create_uart_device(
+    uart_config: LinuxUartHalConfig, config: Bno085Config
+) -> Bno085: ...
+
 def create_device(
     spi_config: LinuxSpiHalConfig,
     config: Bno085Config = ...,
@@ -659,6 +690,10 @@ __all__ = [
     "HalInterface",
     "LinuxSpiHal",
     "LinuxSpiHalConfig",
+    "LinuxUartHalConfig",
+    "LinuxUartHal",
+    "create_uart_device",
+    "SpiReadMode",
     "MockHal",
     "OscillatorType",
     "ProductIdEntry",

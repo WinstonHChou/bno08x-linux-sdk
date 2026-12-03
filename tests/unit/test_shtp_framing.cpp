@@ -60,9 +60,9 @@ TEST_CASE("shtp", "header encode/decode round-trips") {
   }
 }
 
-TEST_CASE("shtp", "channel zero and out-of-range channels are rejected") {
+TEST_CASE("shtp", "channel zero advertisements are valid but out-of-range channels are rejected") {
   const auto zero = makeHeader(8, false, 0, 0);
-  CHECK_FALSE(detail::decodeHeader(zero.data()).well_formed);
+  CHECK_TRUE(detail::decodeHeader(zero.data()).well_formed);
   const auto high = makeHeader(8, false, 8, 0);
   CHECK_FALSE(detail::decodeHeader(high.data()).well_formed);
   const auto too_big = makeHeader(1025, false, 3, 0);
@@ -122,7 +122,7 @@ TEST_CASE("shtp", "small payloads produce exactly one transfer") {
 
 TEST_CASE("shtp", "invalid inputs produce no transfers") {
   CHECK_TRUE(detail::fragmentPayload({}, 3).empty());
-  CHECK_TRUE(detail::fragmentPayload({1, 2, 3}, 0).empty());   // channel 0 illegal
+  CHECK_TRUE(detail::fragmentPayload({1, 2, 3}, 0).empty());   // this data-channel helper reserves control channel 0
   CHECK_TRUE(detail::fragmentPayload({1, 2, 3}, 42).empty());  // channel > 7 illegal
 }
 

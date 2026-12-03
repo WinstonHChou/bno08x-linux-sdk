@@ -10,6 +10,7 @@
 # visibility guarantees the linker never sees them as duplicates.
 add_executable(bno08x_unit_tests
   ../src/shtp_framing.cpp
+  ../src/uart_framing.cpp
   unit/test_main.cpp
   unit/test_types.cpp
   unit/test_euler.cpp
@@ -17,10 +18,14 @@ add_executable(bno08x_unit_tests
   unit/test_hal_config.cpp
   unit/test_bno085_pipeline.cpp
   unit/test_safety.cpp
+  unit/test_transport_errors.cpp
+  unit/test_uart.cpp
   unit/test_orientation.cpp
 )
 
 target_compile_features(bno08x_unit_tests PRIVATE cxx_std_17)
+target_compile_definitions(bno08x_unit_tests PRIVATE
+  BNO08X_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
 target_include_directories(bno08x_unit_tests PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -44,6 +49,19 @@ set_tests_properties(bno08x.unit PROPERTIES
   LABELS "unit"
   TIMEOUT 30
 )
+
+# Optional stdlib-only CLI test; the native SDK itself never requires Python.
+if(TARGET cpp_uart_imu AND NOT CMAKE_CROSSCOMPILING)
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME bno08x.uart_capture
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/uart_capture.py" "$<TARGET_FILE:cpp_uart_imu>")
+    set_tests_properties(bno08x.uart_capture PROPERTIES TIMEOUT 15 LABELS "transport;example")
+    add_test(NAME bno08x.uart_probe
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/uart_probe.py")
+    set_tests_properties(bno08x.uart_probe PROPERTIES TIMEOUT 150 LABELS "transport;example")
+  endif()
+endif()
 
 if(BNO08X_GPIOD_VERSION_MAJOR EQUAL 1)
   add_executable(bno08x_transport_faults transport_faults.cpp

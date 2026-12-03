@@ -24,6 +24,16 @@ if(BNO08X_INSTALL)
   )
 endif()
 
+add_executable(cpp_uart_imu cpp_uart_imu.cpp)
+target_compile_features(cpp_uart_imu PRIVATE cxx_std_17)
+target_link_libraries(cpp_uart_imu PRIVATE bno08x_sdk bno08x::compiler_settings Threads::Threads)
+set_target_properties(cpp_uart_imu PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/examples"
+  FOLDER "bno08x_sdk/examples")
+if(BNO08X_INSTALL)
+  install(TARGETS cpp_uart_imu RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}/bno08x_sdk")
+endif()
+
 # ---------------------------------------------------------------------------
 # The Python example is exercised by `ctest` only when the bindings and an
 # interpreter are both available; it never requires hardware because the SDK's

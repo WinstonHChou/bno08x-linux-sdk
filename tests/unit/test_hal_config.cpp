@@ -223,6 +223,26 @@ TEST_CASE("hal-config", "MockHal advertises like a real hub unless told not to")
   CHECK_EQ(dead.pendingTransfers(), 0u);
 }
 
+TEST_CASE("hal-config", "receive strategy and readiness bounds are validated") {
+  LinuxSpiHalConfig c;
+  std::string warnings;
+  CHECK_TRUE(c.read_mode == SpiReadMode::HeaderPeek);
+  CHECK_TRUE(c.control_reset);
+  CHECK_EQ(c.io_ready_timeout.count(), 125);
+  c.io_ready_timeout = std::chrono::milliseconds(-1);
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
+  c.io_ready_timeout = std::chrono::milliseconds(1001);
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
+  c.io_ready_timeout = std::chrono::milliseconds(0);
+  c.read_mode = static_cast<SpiReadMode>(99);
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
+  c.read_mode = SpiReadMode::FixedWindow;
+  CHECK_NO_THROW(c.validate(warnings));
+  c.control_reset = false;
+  c.nrst_line_offset = c.hintn_line_offset;
+  CHECK_NO_THROW(c.validate(warnings));
+}
+
 TEST_CASE("hal-config", "HAL interface description is informative") {
   MockHal hal;
   const std::string d = hal.describe();

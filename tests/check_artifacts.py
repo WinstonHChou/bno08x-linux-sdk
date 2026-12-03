@@ -17,9 +17,13 @@ def check(path):
             names = archive.getnames()
             for suffix in ("cmake/PatchSh2.cmake", "tests/unit/test_safety.cpp",
                            "tests/unit/test_orientation.cpp", "SAFETY_FIXES.md",
+                           "include/bno08x/linux_uart_hal.hpp", "src/linux_uart_hal.cpp",
+                           "src/uart_framing.cpp", "tests/unit/test_uart.cpp",
+                           "docs/UART_SHTP.md", "tests/fixtures/uart_advert_no_timeout.hex",
                            "third_party/Apache-2.0.txt", "pyproject.toml"):
                 assert any(n.endswith(suffix) for n in names), (path, suffix)
     assert not any("__pycache__" in n or n.endswith(".pyc") for n in names), path
+    assert not any(Path(n).name.startswith("pi-session-") and n.endswith(".html") for n in names), path
     print("Artifact essentials passed:", path)
 
 
