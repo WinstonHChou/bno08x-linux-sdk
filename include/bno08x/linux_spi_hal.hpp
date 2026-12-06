@@ -59,11 +59,17 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// Offset of the NRST line inside @c gpio_chip_path (active-low output).
   unsigned int nrst_line_offset{18};
 
+  /// Optional active-low PS0/WAKE output on the same gpiochip (-1 disables).
+  /// Held HIGH across reset for SPI boot selection, then pulsed LOW before
+  /// host-initiated SPI writes when HINTN is HIGH (datasheet §1.2.4.3).
+  int wake_line_offset{-1};
+
   /// Optional: resolve the offsets above by line *name* instead (libgpiod v2
   /// only, e.g. "PA.06").  When non-empty the name wins and the offset must be
   /// a legal fallback.
   std::string hintn_line_name;
   std::string nrst_line_name;
+  std::string wake_line_name;
 
   /// SPI clock in Hz.  The BNO08x datasheet allows up to 7.8 MHz but signal
   /// integrity on jumper wires makes > 3 MHz unreliable, so the SDK refuses it.
@@ -77,8 +83,8 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// Advertised payloads beyond this window fail before copying.
   unsigned read_window_bytes{1020};
 
-  /// Maximum HINTN wait before a write or the repeated packet read. No WAKE
-  /// GPIO is driven; a sleeping sensor may need an external wake mechanism.
+  /// Maximum HINTN wait before a write or the repeated packet read. If no WAKE
+  /// GPIO is configured, a sleeping sensor cannot be woken for host writes.
   std::chrono::milliseconds io_ready_timeout{125};
 
   /// SPI mode 0..3.  The BNO08x requires mode 3 (CPOL=1, CPHA=1); values other
@@ -111,8 +117,10 @@ struct BNO08X_API LinuxSpiHalConfig {
   /// How long NRST is held asserted, in milliseconds.  Must be >= 18 ms.
   std::uint32_t reset_assert_ms{20};
 
-  /// Grace period after releasing NRST before the hub is polled again.
-  std::uint32_t reset_release_wait_ms{60};
+  /// Optional settle delay after releasing NRST before waiting for boot HINTN.
+  /// Defaults to 0 ms so reset() immediately guards against a stale latched-LOW
+  /// HINTN and catches the ~94 ms boot assertion without sleeping past it.
+  std::uint32_t reset_release_wait_ms{0};
 
   /// Maximum HINTN wait after reset(). HINTN readiness alone is not decoded
   /// SH-2 reset completion; Bno085 separately waits for the EXEC notification.

@@ -388,8 +388,10 @@ class LinuxSpiHalConfig:
     gpio_chip_path: str
     hintn_line_offset: int
     nrst_line_offset: int
+    wake_line_offset: int
     hintn_line_name: str
     nrst_line_name: str
+    wake_line_name: str
     max_speed_hz: int
     read_mode: SpiReadMode
     read_window_bytes: int

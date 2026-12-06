@@ -14,25 +14,36 @@
 #include <vector>
 
 struct gpiod_chip { bool live; } chip_state{};
-struct gpiod_line { unsigned id; bool requested; } lines[2]{{18,false},{14,false}};
+struct gpiod_line { unsigned id; bool requested; } lines[3]{{18,false},{14,false},{22,false}};
 namespace {
 int stage = 0;
 int fd_count = 0;
 unsigned advertised = 24, channel = 3, sequence = 0;
 unsigned repeated_length = 24, repeated_channel = 3, repeated_sequence = 0;
 bool continued = false, peek_pending = false;
-unsigned message_calls = 0, write_calls = 0, reset_requests = 0;
+unsigned message_calls = 0, write_calls = 0, reset_requests = 0, wake_requests = 0;
 unsigned fixed_window_bytes = 0;
-int initial_reset = -1;
+int initial_reset = -1, initial_wake = -1;
 bool asserted = true, ready_after_peek = true, gpio_error = false, short_transfer = false;
+bool wake_asserts_hintn = false;
 unsigned ready_after_checks = 0;
 std::vector<unsigned> read_lengths;
 std::vector<int> reset_values;
+std::vector<int> wake_values;
+std::vector<int> hint_sequence;
+std::vector<unsigned char> write_rx_reply;
 void require(bool value) { if (!value) throw std::runtime_error("transport fault assertion failed"); }
+bool isZeroTx(const spi_ioc_transfer& s) {
+  if (!s.tx_buf) return false;
+  const auto* tx = reinterpret_cast<const unsigned char*>(s.tx_buf);
+  for (unsigned i = 0; i < s.len; ++i) {
+    if (tx[i] != 0) return false;
+  }
+  return true;
+}
 void requireZeroTx(const spi_ioc_transfer& s) {
   require(s.tx_buf != 0 && s.rx_buf != 0 && s.tx_buf != s.rx_buf);
-  const auto* tx = reinterpret_cast<const unsigned char*>(s.tx_buf);
-  for (unsigned i = 0; i < s.len; ++i) require(tx[i] == 0);
+  require(isZeroTx(s));
 }
 template<class Exception, class F> void rejects(F action) {
   bool caught = false;
@@ -48,17 +59,19 @@ bno08x::LinuxSpiHalConfig config() {
   return c;
 }
 void clean() {
-  require(!chip_state.live && !lines[0].requested && !lines[1].requested && fd_count == 0);
+  require(!chip_state.live && !lines[0].requested && !lines[1].requested &&
+          !lines[2].requested && fd_count == 0);
 }
 void fresh() {
   clean(); stage = 0;
   advertised = repeated_length = 24; channel = repeated_channel = 3;
   sequence = repeated_sequence = 0; continued = peek_pending = false;
-  message_calls = write_calls = reset_requests = ready_after_checks = 0;
+  message_calls = write_calls = reset_requests = wake_requests = ready_after_checks = 0;
   fixed_window_bytes = 0;
-  initial_reset = -1;
-  asserted = ready_after_peek = true; gpio_error = short_transfer = false;
-  read_lengths.clear(); reset_values.clear();
+  initial_reset = initial_wake = -1;
+  asserted = ready_after_peek = true; gpio_error = short_transfer = wake_asserts_hintn = false;
+  read_lengths.clear(); reset_values.clear(); wake_values.clear();
+  hint_sequence.clear(); write_rx_reply.clear();
 }
 void header(unsigned char* out, unsigned length, unsigned chan, unsigned seq, bool cont = false) {
   out[0] = static_cast<unsigned char>(length);
@@ -85,8 +98,15 @@ int __wrap_ioctl(int, unsigned long request, ...) {
     auto* s = static_cast<spi_ioc_transfer*>(p);
     require(s->cs_change == 0 && s->bits_per_word == 8);
     ++message_calls;
-    if (!s->rx_buf) {
-      require(asserted && s->tx_buf); ++write_calls;
+    if (!isZeroTx(*s)) {
+      require(asserted && s->tx_buf && s->rx_buf && s->tx_buf != s->rx_buf);
+      ++write_calls;
+      auto* out = reinterpret_cast<unsigned char*>(s->rx_buf);
+      std::memset(out, 0, s->len);
+      if (!write_rx_reply.empty()) {
+        const std::size_t n = std::min<std::size_t>(s->len, write_rx_reply.size());
+        std::memcpy(out, write_rx_reply.data(), n);
+      }
     } else {
       requireZeroTx(*s);
       require(asserted && s->len >= 4 && s->len <= 1024);
@@ -118,13 +138,22 @@ gpiod_chip* gpiod_chip_open(const char*) {
   chip_state.live = true; return &chip_state;
 }
 void gpiod_chip_close(gpiod_chip*) {
-  require(!lines[0].requested && !lines[1].requested); chip_state.live = false;
+  require(!lines[0].requested && !lines[1].requested && !lines[2].requested);
+  chip_state.live = false;
 }
 gpiod_line* gpiod_chip_get_line(gpiod_chip*, unsigned offset) {
   if (stage == 3 && offset == 14) { errno = EIO; return nullptr; }
-  return offset == 18 ? &lines[0] : &lines[1];
+  if (stage == 8 && offset == 22) { errno = EIO; return nullptr; }
+  if (offset == 18) return &lines[0];
+  if (offset == 22) return &lines[2];
+  return &lines[1];
 }
 int gpiod_line_request_output_flags(gpiod_line* line, const char*, int, int initial) {
+  if (line == &lines[2]) {
+    if (stage == 9) { errno = EIO; return -1; }
+    ++wake_requests; initial_wake = initial;
+    line->requested = true; return 0;
+  }
   if (stage == 2) { errno = EIO; return -1; }
   ++reset_requests; initial_reset = initial;
   line->requested = true; return 0;
@@ -134,12 +163,23 @@ int gpiod_line_request_falling_edge_events_flags(gpiod_line* line, const char*, 
   line->requested = true; return 0;
 }
 void gpiod_line_release(gpiod_line* line) { require(chip_state.live); line->requested = false; }
-int gpiod_line_set_value(gpiod_line*, int value) {
+int gpiod_line_set_value(gpiod_line* line, int value) {
+  if (line == &lines[2]) {
+    wake_values.push_back(value);
+    if (value == 0 && wake_asserts_hintn) asserted = true;
+    return 0;
+  }
   if (stage == 7) { errno = EIO; return -1; }
   reset_values.push_back(value); return 0;
 }
 int gpiod_line_get_value(gpiod_line*) {
   if (gpio_error) { errno = EIO; return -1; }
+  if (!hint_sequence.empty()) {
+    const int v = hint_sequence.front();
+    hint_sequence.erase(hint_sequence.begin());
+    asserted = (v == 0);
+    return v;
+  }
   if (ready_after_checks && --ready_after_checks == 0) asserted = true;
   return asserted ? 0 : 1;
 }
@@ -316,9 +356,87 @@ int main() {
       require(lines_seen == 33 && std::strstr(log, "header=ff ff") &&
               std::strstr(log, "suppressed"));
     }
+    // Stale-LOW HINTN guard during reset: must wait through 0 -> 1 -> 0 before returning.
+    fresh();
+    {
+      auto c = config();
+      c.boot_wait_timeout = std::chrono::milliseconds(500);
+      bno08x::LinuxSpiHal hal(c); hal.open();
+      hint_sequence = {0, 0, 0, 1, 1, 0};
+      hal.reset();
+      require(hint_sequence.empty());
+      require(reset_values == std::vector<int>({0, 1}));
+    }
+    // HeaderPeek continuation staging: 4-byte peek consumes a sequence number, so
+    // the repeated packet (same length, cont=1, seq+1) is staged for the next read.
+    fresh();
+    {
+      bno08x::LinuxSpiHal hal(config()); hal.open();
+      unsigned char output[1024]; std::memset(output, 0xcc, sizeof(output));
+      std::uint32_t stamp = 0;
+      advertised = repeated_length = 24;
+      sequence = 0; repeated_sequence = 1; continued = true;
+      require(hal.read(output, sizeof(output), stamp) == 4);
+      require(output[0] == 24 && output[1] == 0 && output[2] == 3 && output[3] == 0);
+      asserted = false;
+      require(hal.dataReady());
+      const auto pr = hal.poll(std::chrono::milliseconds(1), 4);
+      require(!pr.timed_out && pr.events == 1);
+      const unsigned char command[]{6, 0, 2, 0, 0xf9, 0};
+      require(hal.write(command, sizeof(command)) == 0 && write_calls == 0);
+      require(hal.read(output, sizeof(output), stamp) == 24);
+      require(output[0] == 24 && output[1] == 0x80 && output[2] == 3 && output[3] == 1 &&
+              output[4] == 0x5a);
+      require(read_lengths == std::vector<unsigned>({4, 24}) && message_calls == 2);
+      require(!hal.dataReady());
+    }
+    // Full-duplex write() captures simultaneous SHTP RX and stages it for next read().
+    fresh();
+    {
+      bno08x::LinuxSpiHal hal(config()); hal.open();
+      write_rx_reply = {6, 0, 2, 7, 0xab, 0xcd};
+      const unsigned char command[]{6, 0, 2, 0, 0xf9, 0};
+      require(hal.write(command, sizeof(command)) == 6 && write_calls == 1);
+      asserted = false;
+      require(hal.dataReady());
+      require(hal.write(command, sizeof(command)) == 0 && write_calls == 1);
+      unsigned char output[64]{}; std::uint32_t stamp = 0;
+      require(hal.read(output, sizeof(output), stamp) == 6);
+      require(output[0] == 6 && output[2] == 2 && output[3] == 7 &&
+              output[4] == 0xab && output[5] == 0xcd);
+      require(read_lengths.empty() && !hal.dataReady());
+    }
+    // Optional PS0/WAKE GPIO rollback, reset deassertion, and RAII wake-pulse lifecycle.
+    for (int failure : {8, 9}) {
+      fresh(); stage = failure;
+      auto c = config(); c.wake_line_offset = 22;
+      bno08x::LinuxSpiHal hal(c);
+      rejects<std::system_error>([&] { hal.open(); });
+      hal.close(); clean();
+    }
+    fresh();
+    {
+      auto c = config(); c.wake_line_offset = 22;
+      bno08x::LinuxSpiHal hal(c); hal.open();
+      require(wake_requests == 1 && initial_wake == 1 && lines[2].requested);
+      require(hal.describe().find("WAKE=22") != std::string::npos);
+      hal.reset();
+      require(wake_values == std::vector<int>({1}));
+      wake_values.clear();
+      const unsigned char command[]{6, 0, 2, 0, 0xf9, 0};
+      asserted = false; wake_asserts_hintn = false;
+      rejects<std::system_error>([&] { hal.write(command, sizeof(command)); });
+      require(hal.lastErrno() == ETIMEDOUT && write_calls == 0);
+      require(wake_values == std::vector<int>({0, 1}));  // RAII restores HIGH on error
+      wake_values.clear();
+      asserted = false; wake_asserts_hintn = true;
+      require(hal.write(command, sizeof(command)) == 6 && write_calls == 1);
+      require(wake_values == std::vector<int>({0, 1}));
+    }
     clean();
     std::cout << "Injected transport regressions passed: rollback, reset ownership/boot wait, "
-                 "fixed window, header peek/repeated framing, bounds, readiness and short transfers.\n";
+                 "stale HINTN, fixed window, header peek/continuation staging, write RX, "
+                 "PS0/WAKE, bounds, readiness and short transfers.\n";
     return 0;
   } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

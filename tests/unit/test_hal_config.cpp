@@ -228,6 +228,8 @@ TEST_CASE("hal-config", "receive strategy and readiness bounds are validated") {
   std::string warnings;
   CHECK_TRUE(c.read_mode == SpiReadMode::HeaderPeek);
   CHECK_TRUE(c.control_reset);
+  CHECK_EQ(c.reset_release_wait_ms, 0u);
+  CHECK_EQ(c.wake_line_offset, -1);
   CHECK_EQ(c.io_ready_timeout.count(), 125);
   c.io_ready_timeout = std::chrono::milliseconds(-1);
   CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
@@ -238,7 +240,17 @@ TEST_CASE("hal-config", "receive strategy and readiness bounds are validated") {
   CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
   c.read_mode = SpiReadMode::FixedWindow;
   CHECK_NO_THROW(c.validate(warnings));
+  c.wake_line_offset = -2;
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
+  c.wake_line_offset = 1025;
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
+  c.wake_line_offset = static_cast<int>(c.hintn_line_offset);
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
+  c.wake_line_offset = static_cast<int>(c.nrst_line_offset);
+  CHECK_THROWS_AS(c.validate(warnings), std::invalid_argument);
   c.control_reset = false;
+  CHECK_NO_THROW(c.validate(warnings));  // unused NRST does not collide with WAKE
+  c.wake_line_offset = 22;
   c.nrst_line_offset = c.hintn_line_offset;
   CHECK_NO_THROW(c.validate(warnings));
 }

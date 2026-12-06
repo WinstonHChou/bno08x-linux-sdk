@@ -48,6 +48,9 @@ struct LinuxSpiHal::Impl {
   gpiod_chip* chip{nullptr};
   bool opened{false};
   unsigned diagnostic_lines{0};
+  std::array<std::uint8_t, shtp::kMaxTransferIn> staged_packet{};
+  unsigned staged_size{0};
+  std::uint32_t staged_timestamp{0};
   void diagnostic(const char* phase, const std::uint8_t* header = nullptr) noexcept {
     if (!cfg.verbose_bring_up) return;
     if (diagnostic_lines > 32) return;
@@ -67,12 +70,15 @@ struct LinuxSpiHal::Impl {
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
   gpiod_line_request* hint{nullptr};
   gpiod_line_request* reset{nullptr};
+  gpiod_line_request* wake{nullptr};
   gpiod_edge_event_buffer* events{nullptr};
 #else
   gpiod_line* hint{nullptr};
   gpiod_line* reset{nullptr};
+  gpiod_line* wake{nullptr};
   bool hint_requested{false};
   bool reset_requested{false};
+  bool wake_requested{false};
 #endif
   void bump(std::uint64_t Statistics::* field, std::uint64_t n = 1) {
     std::lock_guard<std::mutex> lock(stats_mutex);
@@ -81,21 +87,31 @@ struct LinuxSpiHal::Impl {
   // Always release requests before their parent chip; works at any open stage.
   void release() noexcept {
     opened = false;
+    staged_size = 0;
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
     if (hint) gpiod_line_request_release(hint);
     if (reset) gpiod_line_request_release(reset);
+    if (wake) gpiod_line_request_release(wake);
     if (events) gpiod_edge_event_buffer_free(events);
     events = nullptr;
 #else
     if (hint_requested) gpiod_line_release(hint);
     if (reset_requested) gpiod_line_release(reset);
-    hint_requested = reset_requested = false;
+    if (wake_requested) gpiod_line_release(wake);
+    hint_requested = reset_requested = wake_requested = false;
 #endif
-    hint = nullptr; reset = nullptr;
+    hint = nullptr; reset = nullptr; wake = nullptr;
     if (chip) gpiod_chip_close(chip);
     chip = nullptr;
     if (fd >= 0) ::close(fd);
     fd = -1;
+  }
+  bool hasWake() const noexcept {
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    return wake != nullptr;
+#else
+    return wake_requested;
+#endif
   }
   int level() const {
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
@@ -114,6 +130,18 @@ struct LinuxSpiHal::Impl {
 #endif
     if (rc < 0) fail("drive NRST on " + cfg.gpio_chip_path);
   }
+  int setWake(bool asserted) noexcept {
+    if (!hasWake()) return 0;
+#if BNO08X_GPIOD_VERSION_MAJOR >= 2
+    return gpiod_line_request_set_value(wake, static_cast<unsigned>(cfg.wake_line_offset),
+        asserted ? GPIOD_LINE_VALUE_INACTIVE : GPIOD_LINE_VALUE_ACTIVE);
+#else
+    return gpiod_line_set_value(wake, asserted ? 0 : 1);
+#endif
+  }
+  void driveWake(bool asserted) {
+    if (setWake(asserted) < 0) fail("drive PS0/WAKE on " + cfg.gpio_chip_path);
+  }
   void waitReady(std::chrono::milliseconds timeout, const char* phase) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     for (;;) {
@@ -124,7 +152,9 @@ struct LinuxSpiHal::Impl {
         last_errno.store(ETIMEDOUT);
         throw std::system_error(ETIMEDOUT, std::system_category(),
             "HINTN stayed HIGH before " + std::string(phase) +
-            " on " + cfg.spidev_path + "; PS0/WAKE is not controlled by this HAL");
+            " on " + cfg.spidev_path +
+            (hasWake() ? " even after asserting PS0/WAKE"
+                       : "; PS0/WAKE is not controlled by this HAL"));
       }
       std::this_thread::sleep_for(std::chrono::microseconds(100));
     }
@@ -181,8 +211,17 @@ bool LinuxSpiHalConfig::validate(std::string& warnings) const {
     throw std::invalid_argument("SPI and gpiochip paths must not be empty");
   if (hintn_line_offset > 1024 || (control_reset && nrst_line_offset > 1024))
     throw std::invalid_argument("GPIO offsets must be <= 1024");
+  if (wake_line_offset < -1 || wake_line_offset > 1024)
+    throw std::invalid_argument("wake_line_offset must be -1 or 0..1024");
   if (control_reset && hintn_line_offset == nrst_line_offset && hintn_line_name == nrst_line_name)
     throw std::invalid_argument("HINTN and NRST must be distinct lines");
+  if (wake_line_offset >= 0) {
+    const auto wake_off = static_cast<unsigned>(wake_line_offset);
+    if (wake_off == hintn_line_offset && wake_line_name == hintn_line_name)
+      throw std::invalid_argument("WAKE and HINTN must be distinct lines");
+    if (control_reset && wake_off == nrst_line_offset && wake_line_name == nrst_line_name)
+      throw std::invalid_argument("WAKE and NRST must be distinct lines");
+  }
   if (max_speed_hz < kSpeedFloorHz || max_speed_hz > kSpeedHardLimitHz)
     throw std::invalid_argument("SPI speed outside supported range");
   if (read_mode != SpiReadMode::HeaderPeek && read_mode != SpiReadMode::FixedWindow)
@@ -202,7 +241,7 @@ bool LinuxSpiHalConfig::validate(std::string& warnings) const {
   if (idle_sleep_us > 5000 || boot_wait_timeout.count() < 0 || boot_wait_timeout.count() > 10000)
     throw std::invalid_argument("Invalid idle or boot timeout");
 #if BNO08X_GPIOD_VERSION_MAJOR < 2
-  if (!hintn_line_name.empty() || !nrst_line_name.empty())
+  if (!hintn_line_name.empty() || !nrst_line_name.empty() || !wake_line_name.empty())
     warnings = "libgpiod v1 uses numeric offsets instead of line names";
 #endif
   return !warnings.empty();
@@ -231,7 +270,7 @@ void LinuxSpiHal::open() {
     impl_->chip = gpiod_chip_open(c.gpio_chip_path.c_str());
     if (!impl_->chip) fail("gpiod_chip_open " + c.gpio_chip_path);
 #if BNO08X_GPIOD_VERSION_MAJOR >= 2
-    auto request = [&](bool output, unsigned& offset, const std::string& name) {
+    auto request = [&](bool output, bool open_drain, unsigned& offset, const std::string& name) {
       if (!name.empty()) {
         int value = gpiod_chip_get_line_offset_from_name(impl_->chip, name.c_str());
         if (value < 0) fail("resolve GPIO " + name);
@@ -246,9 +285,9 @@ void LinuxSpiHal::open() {
         fail("set GPIO direction");
       if (output) {
         if (gpiod_line_settings_set_output_value(settings.get(), GPIOD_LINE_VALUE_ACTIVE) < 0)
-          fail("set NRST initial value");
-        if (c.reset_open_drain && gpiod_line_settings_set_drive(settings.get(), GPIOD_LINE_DRIVE_OPEN_DRAIN) < 0)
-          fail("set NRST drive");
+          fail("set GPIO initial value");
+        if (open_drain && gpiod_line_settings_set_drive(settings.get(), GPIOD_LINE_DRIVE_OPEN_DRAIN) < 0)
+          fail("set GPIO drive");
       } else {
         if (gpiod_line_settings_set_bias(settings.get(), GPIOD_LINE_BIAS_PULL_UP) < 0 ||
             gpiod_line_settings_set_edge_detection(settings.get(), GPIOD_LINE_EDGE_FALLING) < 0)
@@ -263,8 +302,13 @@ void LinuxSpiHal::open() {
       if (!result) fail("request GPIO line " + std::to_string(offset));
       return result;
     };
-    if (c.control_reset) impl_->reset = request(true, c.nrst_line_offset, c.nrst_line_name);
-    impl_->hint = request(false, c.hintn_line_offset, c.hintn_line_name);
+    if (c.control_reset) impl_->reset = request(true, c.reset_open_drain, c.nrst_line_offset, c.nrst_line_name);
+    if (c.wake_line_offset >= 0) {
+      unsigned wake_off = static_cast<unsigned>(c.wake_line_offset);
+      impl_->wake = request(true, false, wake_off, c.wake_line_name);
+      c.wake_line_offset = static_cast<int>(wake_off);
+    }
+    impl_->hint = request(false, false, c.hintn_line_offset, c.hintn_line_name);
     impl_->events = gpiod_edge_event_buffer_new(c.event_batch_size);
     if (!impl_->events) fail("allocate edge buffer");
 #else
@@ -275,6 +319,13 @@ void LinuxSpiHal::open() {
           c.reset_open_drain ? GPIOD_LINE_REQUEST_FLAG_OPEN_DRAIN : 0, 1) < 0)
         fail("request NRST");
       impl_->reset_requested = true;
+    }
+    if (c.wake_line_offset >= 0) {
+      impl_->wake = gpiod_chip_get_line(impl_->chip, static_cast<unsigned>(c.wake_line_offset));
+      if (!impl_->wake) fail("get PS0/WAKE line");
+      if (gpiod_line_request_output_flags(impl_->wake, c.gpio_consumer.c_str(), 0, 1) < 0)
+        fail("request PS0/WAKE");
+      impl_->wake_requested = true;
     }
     impl_->hint = gpiod_chip_get_line(impl_->chip, c.hintn_line_offset);
     if (!impl_->hint) fail("get HINTN line");
@@ -311,16 +362,31 @@ bool LinuxSpiHal::isOpen() const noexcept {
 const LinuxSpiHalConfig& LinuxSpiHal::config() const noexcept { return impl_->cfg; }
 std::string LinuxSpiHal::describe() const {
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  return "linux_spi{" + impl_->cfg.spidev_path + ", " + impl_->cfg.gpio_chip_path + "}";
+  std::string out = "linux_spi{" + impl_->cfg.spidev_path + ", " + impl_->cfg.gpio_chip_path;
+  if (impl_->cfg.wake_line_offset >= 0) {
+    out += ", WAKE=" + std::to_string(impl_->cfg.wake_line_offset);
+  }
+  out += "}";
+  return out;
 }
 bool LinuxSpiHal::dataReady() const noexcept {
   std::lock_guard<std::mutex> lock(impl_->mutex);
-  return impl_->opened && impl_->level() == 0;
+  return impl_->opened && (impl_->staged_size > 0 || impl_->level() == 0);
 }
 int LinuxSpiHal::read(std::uint8_t* buffer, unsigned len, std::uint32_t& timestamp) {
   std::unique_lock<std::mutex> lock(impl_->mutex);
   if (!impl_->opened) return 0;
   if (!buffer || len < 4) return status::kBadParam;
+  if (impl_->staged_size > 0) {
+    if (impl_->staged_size > len) return status::kBadParam;
+    const unsigned n = impl_->staged_size;
+    std::memcpy(buffer, impl_->staged_packet.data(), n);
+    timestamp = impl_->staged_timestamp;
+    impl_->staged_size = 0;
+    impl_->bump(&Statistics::shtp_transfers_read);
+    impl_->bump(&Statistics::shtp_bytes_read, n);
+    return static_cast<int>(n);
+  }
   int level = impl_->level();
   if (level < 0) fail("read HINTN");
   if (level) {
@@ -365,6 +431,20 @@ int LinuxSpiHal::read(std::uint8_t* buffer, unsigned len, std::uint32_t& timesta
         impl_->bump(&Statistics::malformed_headers);
         throw std::runtime_error("Invalid or changed repeated SHTP header after SPI peek");
       }
+      if (repeated.continuation && repeated.length == first.length &&
+          repeated.sequence == static_cast<std::uint8_t>(first.sequence + 1u)) {
+        // SHTP §2.3.1 consumes a sequence number for the 4-byte peek transfer;
+        // deliver the peek header first and stage the continuation transfer so
+        // CEVA's SHTP assembler sees exact sequence continuity.
+        std::memcpy(impl_->staged_packet.data(), packet.data(), repeated.length);
+        impl_->staged_size = repeated.length;
+        impl_->staged_timestamp = now;
+        std::memcpy(buffer, header.data(), 4);
+        timestamp = now;
+        impl_->bump(&Statistics::shtp_transfers_read);
+        impl_->bump(&Statistics::shtp_bytes_read, 4);
+        return 4;
+      }
       // Use the repeated header's own length/sequence/continuation, not stale
       // peek metadata. A shorter repeated length is allowed by the protocol.
       std::memcpy(buffer, packet.data(), repeated.length);
@@ -402,13 +482,43 @@ int LinuxSpiHal::write(const std::uint8_t* data, unsigned len) {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!impl_->opened) return status::kError;
   if (!data || len < 4 || len > shtp::kMaxTransferOut) return status::kBadParam;
+  if (impl_->staged_size > 0) return 0;  // service staged RX transfer first
+  std::vector<std::uint8_t> rx(len, 0);
   spi_ioc_transfer segment{};
   segment.tx_buf = reinterpret_cast<std::uintptr_t>(data);
+  segment.rx_buf = reinterpret_cast<std::uintptr_t>(rx.data());
   segment.len = len; segment.speed_hz = impl_->cfg.max_speed_hz;
   segment.bits_per_word = 8; segment.cs_change = 0;
+  struct WakeGuard {
+    Impl* impl;
+    bool active{false};
+    ~WakeGuard() {
+      if (active) static_cast<void>(impl->setWake(false));
+    }
+  } wake_guard{impl_.get(), false};
   try {
+    if (impl_->hasWake()) {
+      const int lvl = impl_->level();
+      if (lvl < 0) fail("read HINTN before SPI write");
+      if (lvl != 0) {
+        impl_->driveWake(true);
+        wake_guard.active = true;
+      }
+    }
     impl_->waitReady(impl_->cfg.io_ready_timeout, "SPI write");
     impl_->transfer(&segment, 1, len);
+    if (wake_guard.active) {
+      wake_guard.active = false;
+      impl_->driveWake(false);
+    }
+    const auto rx_hdr = detail::decodeHeader(rx.data());
+    if (rx_hdr.well_formed && rx_hdr.channel < 6) {
+      const unsigned rx_len = std::min<unsigned>(len, rx_hdr.length);
+      std::memcpy(impl_->staged_packet.data(), rx.data(), rx_len);
+      impl_->staged_size = rx_len;
+      impl_->staged_timestamp = clockUs();
+      impl_->diagnostic("write-rx", rx.data());
+    }
     impl_->bump(&Statistics::shtp_transfers_written);
     impl_->bump(&Statistics::shtp_bytes_written, len);
     std::this_thread::sleep_for(std::chrono::microseconds(impl_->cfg.write_guard_us));
@@ -423,13 +533,45 @@ std::uint32_t LinuxSpiHal::getTimeUs() const noexcept { return clockUs(); }
 void LinuxSpiHal::reset() {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   if (!impl_->opened) throw std::runtime_error("reset on closed LinuxSpiHal");
+  impl_->staged_size = 0;
+  if (impl_->hasWake()) impl_->driveWake(false);  // PS0 must be HIGH across reset for SPI boot
   impl_->drive(true);
   impl_->diagnostic("NRST asserted LOW");
   std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_assert_ms));
   impl_->drive(false);
   impl_->bump(&Statistics::reset_count);
-  impl_->diagnostic("NRST released HIGH; waiting for HINTN LOW");
-  std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_release_wait_ms));
+  const auto release_time = std::chrono::steady_clock::now();
+  int hint_level = impl_->level();
+  if (hint_level < 0) fail("read HINTN after releasing NRST");
+  if (impl_->cfg.verbose_bring_up) {
+    char msg[96];
+    std::snprintf(msg, sizeof(msg), "NRST released HIGH (wait %u ms); HINTN=%d",
+                  impl_->cfg.reset_release_wait_ms, hint_level);
+    impl_->diagnostic(msg);
+  }
+  // On TXB0108-buffered headers without an external HINTN pull-up, HINTN can
+  // stay latched LOW across reset from a prior stream until the hub drives
+  // H_INTN HIGH during boot (~90 ms). Clear stale LOW before waiting for boot.
+  if (impl_->cfg.reset_release_wait_ms == 0 && hint_level == 0 &&
+      impl_->cfg.boot_wait_timeout.count() > 0) {
+    const auto stale_cap = std::min(std::chrono::milliseconds(200), impl_->cfg.boot_wait_timeout);
+    const auto deadline = release_time + stale_cap;
+    while (hint_level == 0 && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+      hint_level = impl_->level();
+      if (hint_level < 0) fail("read HINTN while waiting for stale LOW to clear");
+    }
+    if (impl_->cfg.verbose_bring_up) {
+      const auto waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - release_time).count();
+      char msg[96];
+      std::snprintf(msg, sizeof(msg), "stale HINTN=0 wait=%lld ms; HINTN=%d",
+                    static_cast<long long>(waited_ms), hint_level);
+      impl_->diagnostic(msg);
+    }
+  } else if (impl_->cfg.reset_release_wait_ms > 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(impl_->cfg.reset_release_wait_ms));
+  }
   impl_->waitReady(impl_->cfg.boot_wait_timeout, "post-reset boot readiness");
 }
 PollResult LinuxSpiHal::poll(std::chrono::milliseconds timeout, unsigned max_messages) {
@@ -442,6 +584,10 @@ PollResult LinuxSpiHal::poll(std::chrono::milliseconds timeout, unsigned max_mes
   for (;;) {
     std::unique_lock<std::mutex> lock(impl_->mutex);
     if (!impl_->opened) { result.timed_out = true; break; }
+    if (impl_->staged_size > 0) {
+      result.events = 1;
+      break;
+    }
     bool asserted = impl_->level() == 0;
     auto remaining = std::max(std::chrono::nanoseconds::zero(),
         std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now()));

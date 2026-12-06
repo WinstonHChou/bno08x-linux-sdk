@@ -18,11 +18,14 @@ Two important limitations remain:
   multi-instance.
 * **SPI receive still needs physical validation.** The default reads a 4-byte
   header, releases CS, waits for HINTN LOW, then repeats the read for the
-  advertised packet length, including its repeated header. This follows the
-  partial-read mechanism in BNO08x datasheet §1.3.1, but is not a dynamically
-  sized continuous-CS transaction. Fixed-window receive is selectable.
-  Both strategies are bounded to 1024-byte inbound transfers and need target
-  acceptance testing. PS0/WAKE control is not implemented.
+  advertised packet length, including its repeated header (staging SHTP
+  continuation transfers when the peek consumes a sequence number). This
+  follows the partial-read mechanism in BNO08x datasheet §1.3.1, but is not a
+  dynamically sized continuous-CS transaction. Fixed-window receive is
+  selectable, and optional `PS0/WAKE` GPIO control (`wake_line_offset`) is
+  supported. Both receive strategies are bounded to 1024-byte inbound transfers
+  and still require target acceptance testing on an electrically compatible SPI
+  link (see the Jetson Orin Nano `TXB0108` hardware caveat below).
 
 ## Contents
 
@@ -59,12 +62,13 @@ Default SPI clock is **2 MHz**; the SDK caps it at **3 MHz**. Connect:
 | CS | CS matching the selected `/dev/spidevX.Y` node |
 | HINTN | GPIO input, active low, falling-edge events and pull-up |
 | NRST | GPIO output, active-low reset |
-| PS0, PS1 | HIGH for SPI boot mode |
+| PS0/WAKE, PS1 | Both HIGH at reset for SPI boot mode; optionally wire `PS0/WAKE` to a free GPIO (`--wake`) to wake an idle hub for host writes |
 | supply/GND | Appropriate breakout supply / common ground |
 
-Only HINTN and NRST use GPIO requests; CS is controlled by spidev. Do not
-configure the selected CS pin as an interrupt input. An external pull-up may be
-necessary if the GPIO controller cannot provide one reliably.
+Only HINTN, NRST (when SDK-controlled), and optional PS0/WAKE use GPIO
+requests; CS is controlled by spidev. Do not configure the selected CS pin as
+an interrupt input. An external pull-up may be necessary if the GPIO controller
+cannot provide one reliably.
 
 ### Jetson Orin Nano
 
@@ -80,7 +84,8 @@ gpioinfo --help
 Typical 40-pin SPI signals are pins **19 (MOSI), 21 (MISO), 23 (SCLK)**, with
 **24 (CS0) or 26 (CS1)**. Verify the carrier's pinout and active pinmux. A `.1`
 spidev node selects CS1, not CS0. Choose **two additional free GPIOs** for HINTN
-and NRST and configure their pinmux appropriately.
+and NRST (plus an optional third GPIO for `PS0/WAKE`) and configure their pinmux
+appropriately.
 
 The library's historical Jetson preset is `/dev/spidev2.1`, `/dev/gpiochip0`,
 HINTN offset 14, NRST offset 18. **These offsets are not physical header pin
@@ -89,6 +94,44 @@ with the installed version of `gpioinfo`, then set `hintn_line_offset`,
 `nrst_line_offset` and `gpio_chip_path` explicitly. GPIO tool CLI syntax differs
 between libgpiod versions; consult `--help`. Do not manually drive HINTN while
 it is connected to the sensor output.
+
+> **Hardware limitation — Jetson Orin Nano 40-pin `TXB0108` vs. Adafruit BNO085 `BSS138` + `10 kΩ` pull-ups (direct SPI incompatible):**
+> All non-I²C pins on the Jetson Orin Nano Dev Kit 40-pin header (including SPI
+> pins 19, 21, 23, 24, 26 and GPIOs) pass through **TI TXB0108** auto-direction
+> level shifters (~4 kΩ internal steady-state output impedance). Per TI/NVIDIA
+> specifications, TXB0108 pins require external pull-ups/pull-downs **> 50 kΩ**
+> and push-pull inputs capable of **≥ 2 mA** to override the internal holding
+> driver.
+>
+> On the **Adafruit BNO085 breakout**, `SCL` (`SCK` in SPI mode) and `SDA`
+> (`MISO` in SPI mode) pass through **`Q2` (BSS138 open-drain MOSFET level
+> shifters) with `10 kΩ` pull-ups (`R3`/`R4`)** for 5 V I²C compatibility:
+>
+> * **`MISO` (`SDA`, BNO085 → Jetson):** when the hub drives `0`, the BSS138
+>   pulls the TXB0108 latch LOW; when the hub drives `1`, the FET turns OFF and
+>   only the passive `10 kΩ` pull-up fights the TXB0108's `~4 kΩ` hold-LOW
+>   driver ($3.3\text{ V} \times 4\text{ k}\Omega / 14\text{ k}\Omega \approx
+>   0.94\text{ V} \ll V_{IH}$), latching `MISO` LOW (`0x00`) or leaving it stuck
+>   HIGH (`0xFF`) before a low transition.
+> * **`SCK` (`SCL`, Jetson → BNO085):** driving `SCK` LOW fights parallel
+>   `10 kΩ || 10 kΩ = 5 kΩ` through `Q2` ($V_{OL} \approx 1.47\text{ V}$).
+>
+> On hardware at 200 kHz, `NRST` and `HINTN` booted normally and the hub clocked
+> four startup transfers before going idle, but received SPI headers were
+> corrupted to `ff ff ff ff` (`HeaderPeek`) or mostly-zero bytes (`00 00 00 10`,
+> `20 00 10 11`, `00 00 01 fc`, `00 00 80 00` in `FixedWindow`).
+>
+> **Workarounds on Jetson Orin Nano:**
+> 1. **Use I²C-SHTP on `/dev/i2c-7` (pins 3 & 5)** — the Jetson I²C pins use
+>    dedicated open-drain I²C level shifters (not TXB0108), and are hardware-
+>    validated with this breakout (see [docs/I2C_SHTP.md](docs/I2C_SHTP.md)).
+> 2. **Buffer the SPI lines** with a 3.3 V unidirectional push-pull buffer
+>    (e.g., `74LVC125A` / `74AHC125`, or `TXU0304`) between the Jetson header
+>    and the breakout (`SCK`/`MOSI`/`CS` Jetson→hub, `MISO` hub→Jetson). Do not
+>    cascade another BSS138 or TXB0108 shifter.
+> 3. **Use a native 3.3 V BNO085 breakout** without BSS138 level shifters or
+>    `< 50 kΩ` pull-ups on `SCK`/`MISO`, or run SPI on a host with direct 3.3 V
+>    push-pull SPI pins (such as Raspberry Pi).
 
 ### Raspberry Pi
 
@@ -362,8 +405,12 @@ does not demonstrate flash persistence or calibration quality.
    (default **125 ms**, configurable 0..1000 ms).
 3. Clock the advertised number of bytes in a new transaction, **including the
    repeated header**, not just a payload-only tail. Validate its channel,
-   sequence and length before copying into the caller's buffer. Preserve its
-   own continuation/sequence metadata; a shorter repeated length is supported.
+   sequence and length before copying into the caller's buffer. If the hub
+   consumed a sequence number for the 4-byte peek and repeated the same length
+   with `continuation=1` and `seq+1`, the 4-byte peek header is returned first
+   and the continuation packet is staged for the next `read()` so CEVA's SHTP
+   reassembler sees exact sequence continuity. A shorter repeated length is also
+   supported.
 
 This implements the datasheet's header-peek/repeat approach without adopting
 Pika Spark's older SH-2 fork or changing the official v1.4.0 HAL ABI. It does
@@ -381,15 +428,19 @@ unbounded allocation based on bytes received from the bus.
 
 Both modes use explicit zero-filled TX buffers and separate RX storage, rather
 than null-TX/RX-only requests. This matches the reference driver's full-duplex
-TX/RX direction without relying on RX-only controller behavior. Linux
-specifies zero output for null TX too; this is a controller-path compatibility
-comparison, not a proven explanation of the observed startup failures. The
-opening diagnostic includes `read TX=zeros` to identify the updated build.
+TX/RX direction without relying on RX-only controller behavior. The opening
+diagnostic includes `read TX=zeros` to identify the updated build.
 
-Writes also wait for HINTN LOW using `io_ready_timeout`; timeout raises an error
-without sending the command. The HAL does **not** drive PS0/WAKE. Tie PS0/PS1 HIGH
-for SPI boot, but do not assume a permanently HIGH PS0 can wake a sleeping
-sensor. Host-initiated contact while asleep needs an external wake mechanism.
+Writes are also full-duplex: any valid SHTP transfer clocked in simultaneously
+on MISO is staged for the next `read()` rather than discarded, and `write()`
+returns `0` while staged RX data is pending so CEVA drains RX first. Writes wait
+for HINTN LOW using `io_ready_timeout`; timeout raises an error without sending
+the command. Optional `PS0/WAKE` GPIO control (`wake_line_offset`, disabled at
+`-1` by default) is supported: when configured, `PS0/WAKE` is held HIGH across
+reset (for SPI boot selection) and pulsed LOW before an idle host write until
+`HINTN` asserts, then restored HIGH. If `PS0/WAKE` is tied permanently HIGH via
+a solder bridge without GPIO control, host-initiated writes once the hub goes
+idle (`HINTN=1`) will time out.
 
 `verbose_bring_up=true` logs raw peek/packet headers, reset actions and transport
 errors to stderr, capped at 32 lines plus one suppression notice per open.
@@ -402,9 +453,12 @@ Manual service/poll failures are no longer silently converted into no data.
 `LinuxSpiHal::open()` acquires resources but **does not pulse NRST**. When
 `control_reset=true` (default), it initially requests NRST HIGH; the default
 `Bno085::Config::hardware_reset_on_open=true` then performs one startup reset.
-`reset()` waits for HINTN LOW using `boot_wait_timeout` (default 2 seconds), in
-addition to the configured low pulse and post-release grace period. HINTN alone
-is readiness, not proof that SH-2's EXEC reset-complete packet was received.
+`reset_release_wait_ms` defaults to `0 ms`: immediately after releasing NRST
+HIGH, if `HINTN` is still latched LOW (e.g., through a TXB0108 shifter from a
+prior stream), `reset()` waits up to `min(200 ms, boot_wait_timeout)` for the
+stale LOW to clear before waiting for `HINTN` LOW (`boot_wait_timeout`, default
+2 seconds). HINTN alone is readiness, not proof that SH-2's EXEC reset-complete
+packet was received.
 
 For externally/manual-reset hardware, set **all three**:
 
@@ -418,18 +472,21 @@ Calling `reset()` when `control_reset=false` throws rather than pretending to
 reset the device. Merely disabling `hardware_reset_on_open` still acquires NRST
 HIGH unless `control_reset` is also false.
 
-For the Orin Nano pin mapping identified in the bring-up session:
+For SPI bring-up diagnostics (e.g., on Raspberry Pi or a buffered Jetson SPI
+interface; see the Jetson Orin Nano `TXB0108` limitation above before connecting
+an Adafruit breakout directly):
 
 ```bash
-"$HOME/bno08x-build-native/examples/cpp_basic_imu" \
+build/native/examples/cpp_basic_imu \
   --spidev /dev/spidev0.0 --gpio /dev/gpiochip0 \
-  --hintn 105 --nrst 106 --speed 500000 --hz 100 --seconds 10
+  --hintn 105 --nrst 106 --speed 200000 --identify-only
 ```
 
-The example enables bounded diagnostics. Add `--fixed-window` for a receive
-strategy comparison, or `--external-reset` to leave NRST entirely untouched.
-Reset externally before starting the latter. Power off before disconnecting or
-rewiring; never ground RST/CS while a host output is actively driving it.
+The example enables bounded diagnostics. Add `--fixed-window` (with optional
+`--read-window N`) for a receive strategy comparison, `--wake OFFSET` to drive
+`PS0/WAKE`, or `--external-reset` to leave NRST untouched. Reset externally
+before starting the latter. Power off before disconnecting or rewiring; never
+ground RST/CS while a host output is actively driving it.
 
 `poll(timeout_ms,max_messages)` drains available GPIO edge events and checks
 already-low HINTN without waiting for a new edge. Long waits are sliced for

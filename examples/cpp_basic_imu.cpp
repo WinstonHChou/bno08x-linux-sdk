@@ -38,9 +38,13 @@ struct Options {
   std::string gpio_chip = "/dev/gpiochip0";
   unsigned hintn = 14;
   unsigned nrst = 18;
+  int wake = -1;
   std::uint32_t speed_hz = 2000000;
+  std::uint32_t reset_wait_ms = 0;
+  unsigned read_window_bytes = 1020;
   double hz = 100.0;
   double seconds = 20.0;
+  bool identify_only = false;
   bool gyro_integrated_rv = false;
   bool external_reset = false;
   bool fixed_window = false;
@@ -54,11 +58,15 @@ void usage(const char* argv0) {
       << "  --gpio PATH          gpiochip node            (default /dev/gpiochip0)\n"
       << "  --hintn N            HINTN line offset        (default 14)\n"
       << "  --nrst N             NRST line offset         (default 18)\n"
+      << "  --wake N             optional PS0/WAKE offset (default -1, disabled)\n"
       << "  --speed HZ           SPI clock in Hz          (default 2000000, max 3000000)\n"
+      << "  --reset-wait-ms MS   settle delay after NRST  (default 0)\n"
+      << "  --read-window N      payload bytes in fixed-window mode (4..1020, default 1020)\n"
+      << "  --identify-only      verify boot reset notification + product IDs, then exit\n"
       << "  --hz N               report rate in Hz        (default 100)\n"
       << "  --seconds N          run duration             (default 20)\n"
       << "  --external-reset     do not request/drive NRST; reset externally before starting\n"
-      << "  --fixed-window       compare 1024-byte single-transfer receive\n"
+      << "  --fixed-window       compare single-transfer fixed-window receive\n"
       << "  --girv               use the 1 kHz gyro-integrated RV instead\n"
       << "  --quiet              suppress the final statistics table\n"
       << "  --help               show this text\n";
@@ -111,8 +119,18 @@ bool parseArgs(int argc, char** argv, Options& o) {
       if (!nextNum(o.hintn)) return false;
     } else if (arg == "--nrst") {
       if (!nextNum(o.nrst)) return false;
+    } else if (arg == "--wake") {
+      unsigned w = 0;
+      if (!nextNum(w)) return false;
+      o.wake = static_cast<int>(w);
     } else if (arg == "--speed") {
       if (!nextNum(o.speed_hz)) return false;
+    } else if (arg == "--reset-wait-ms") {
+      if (!nextNum(o.reset_wait_ms)) return false;
+    } else if (arg == "--read-window") {
+      if (!nextNum(o.read_window_bytes)) return false;
+    } else if (arg == "--identify-only") {
+      o.identify_only = true;
     } else if (arg == "--hz") {
       if (!nextDouble(o.hz)) return false;
     } else if (arg == "--seconds") {
@@ -170,8 +188,6 @@ int main(int argc, char** argv) {
   if (!parseArgs(argc, argv, opt)) {
     return 2;
   }
-  std::signal(SIGINT, onSignal);
-  std::signal(SIGTERM, onSignal);
 
   if (opt.hz <= 0.0 || opt.hz > 1000.0) {
     std::cerr << "--hz must be in (0, 1000]\n";
@@ -185,7 +201,10 @@ int main(int argc, char** argv) {
   spi.gpio_chip_path = opt.gpio_chip;
   spi.hintn_line_offset = opt.hintn;
   spi.nrst_line_offset = opt.nrst;
+  spi.wake_line_offset = opt.wake;
   spi.max_speed_hz = opt.speed_hz;
+  spi.reset_release_wait_ms = opt.reset_wait_ms;
+  spi.read_window_bytes = opt.read_window_bytes;
   spi.verbose_bring_up = true;
   spi.control_reset = !opt.external_reset;
   spi.read_mode = opt.fixed_window ? bno08x::SpiReadMode::FixedWindow :
@@ -194,12 +213,17 @@ int main(int argc, char** argv) {
   bno08x::Bno085::Config cfg;
   cfg.name = "cpp_basic_imu";
   cfg.hardware_reset_on_open = !opt.external_reset;
-  cfg.reset_recovery_on_open = !opt.external_reset;
+  cfg.reset_recovery_on_open = !opt.external_reset && !opt.identify_only;
+  cfg.read_product_ids_on_open = !opt.identify_only;
   cfg.enable_default_stream_set = false;
   cfg.default_report_interval = interval;
-  cfg.use_internal_service_thread = true;
-  cfg.advert_timeout = std::chrono::milliseconds(2000);
-  if (opt.gyro_integrated_rv) {
+  cfg.use_internal_service_thread = !opt.identify_only;
+  cfg.auto_start_service_thread = !opt.identify_only;
+  cfg.advert_timeout = opt.external_reset ? std::chrono::milliseconds(30000)
+                                          : std::chrono::milliseconds(5000);
+  if (opt.identify_only) {
+    cfg.sensors.clear();
+  } else if (opt.gyro_integrated_rv) {
     cfg.sensors = {
         {bno08x::SensorId::GyroIntegratedRotationVector, std::chrono::microseconds(1000)},
         {bno08x::SensorId::AccelerometerCalibrated, interval},
@@ -213,21 +237,30 @@ int main(int argc, char** argv) {
         {bno08x::SensorId::MagneticFieldCalibrated, interval},
     };
   }
-  cfg.dynamic_calibration = [] {
-    bno08x::DynamicCalibrationConfig c;
-    c.accel = true;
-    c.gyro = true;
-    c.mag = false;
-    return c;
-  }();
+  if (!opt.identify_only) {
+    cfg.dynamic_calibration = [] {
+      bno08x::DynamicCalibrationConfig c;
+      c.accel = true;
+      c.gyro = true;
+      c.mag = false;
+      return c;
+    }();
+  }
 
   std::cout << "bno08x_sdk " << BNO08X_VERSION_STRING << " - basic IMU example\n";
   std::cout << "  transport : " << spi.spidev_path << " @ " << spi.max_speed_hz
             << " Hz (SPI mode 3), " << spi.gpio_chip_path << " HINTN=" << spi.hintn_line_offset
-            << " NRST=" << spi.nrst_line_offset << '\n';
+            << " NRST=" << spi.nrst_line_offset;
+  if (spi.wake_line_offset >= 0) {
+    std::cout << " WAKE=" << spi.wake_line_offset;
+  }
+  std::cout << '\n';
   std::cout << "  receive   : " << (opt.fixed_window ? "fixed-window/one-transfer" : "header-peek/repeated packet")
             << ", reset=" << (opt.external_reset ? "external (NRST untouched)" : "SDK-controlled") << '\n';
-  std::cout << "  rate      : " << opt.hz << " Hz  (" << interval.count() << " us)\n\n";
+  if (!opt.identify_only) {
+    std::cout << "  rate      : " << opt.hz << " Hz  (" << interval.count() << " us)\n";
+  }
+  std::cout << '\n';
 
   bno08x::Bno085 dev(std::make_unique<bno08x::LinuxSpiHal>(spi), std::move(cfg));
 
@@ -246,6 +279,23 @@ int main(int argc, char** argv) {
                  "(see `gpioinfo " << opt.gpio_chip << "`) 4) PS0 and PS1 tied high\n";
     return 1;
   }
+
+  if (opt.identify_only) {
+    std::cout << "  boot      : EXEC reset-complete received\n";
+    try {
+      const auto ids = dev.getProductIds();
+      std::cout << "  hub       : " << ids.summary() << '\n';
+      dev.close();
+      return 0;
+    } catch (const std::exception& ex) {
+      std::cerr << "\nproduct-ID query failed after boot: " << ex.what() << '\n';
+      dev.close();
+      return 1;
+    }
+  }
+
+  std::signal(SIGINT, onSignal);
+  std::signal(SIGTERM, onSignal);
 
   const auto ids = dev.cachedProductIds();
   if (ids) {

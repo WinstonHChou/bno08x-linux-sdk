@@ -144,6 +144,17 @@ UART-strapped hardware or reuse the SPI wiring unchanged.
 * No Jetson tty name or header UART pinmux is assumed. Enable/identify the proper
   UART and ensure it is not owned by a login console, ModemManager or another
   process. The SDK does not change pinmux, boot configuration or serial services.
+* **Jetson Orin Nano 40-pin header UART (`/dev/ttyTHS1`, pins 8 & 10):** on the
+  P3768 carrier board, `UART1_TXD` (pin 8) and `UART1_RXD` (pin 10) pass through
+  the same **TI TXB0108RGYR** level shifters (~4 kΩ internal steady-state drive,
+  requires external pull-ups > 50 kΩ) as the SPI pins. Connecting them directly
+  to an Adafruit BNO085 breakout's `SCL`/`SDA` (`BSS138` + `10 kΩ` pull-ups)
+  violates the TXB0108 specification ($V_{OL} \approx 1.47\text{ V}$ on TX
+  against `10 kΩ || 10 kΩ = 5 kΩ` once the TXB0108 edge accelerator turns off,
+  and ~0.94 V passive pull-up contention on RX). Use a 3.3 V unidirectional
+  push-pull buffer (e.g., `74LVC125A`/`74AHC125`), a pure-3.3 V breakout without
+  BSS138/`10 kΩ` pull-ups, or a true 3 Mbaud-capable 3.3 V USB-UART bridge
+  (e.g., `FT232H`/`CP2102N`/`CH343`; not a 2 Mbps-max `CH340`/`CH341`).
 * For manual grounding of RST, the host reset output must be disconnected first.
 
 ## Native usage

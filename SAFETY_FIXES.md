@@ -107,6 +107,37 @@ two-segment ioctls and verify minimum/maximum windows, channel-0 traffic, short
 transfers, caller capacity and zero-filled TX. This comparison retains the same
 fixed byte count and validation; it remains hardware-unvalidated.
 
+Following hardware validation of I²C-SHTP on the same Jetson Orin Nano Dev Kit +
+Adafruit BNO085 setup, four SPI transport improvements were added to
+`LinuxSpiHal` and verified with unit, fault-injection, Python, and libgpiod-v2
+syntax checks: (1) `reset_release_wait_ms` now defaults to `0 ms` with a
+bounded stale-LOW `HINTN` clearing guard (`min(200 ms, boot_wait_timeout)`),
+(2) `HeaderPeek` stages SHTP continuation transfers (`continuation=1`, `seq+1`,
+same length) after delivering the 4-byte peek header so CEVA sees exact sequence
+continuity, (3) `write()` performs full-duplex RX capture into the staged buffer
+rather than discarding simultaneous MISO frames, and (4) optional `PS0/WAKE`
+GPIO ownership (`wake_line_offset`, disabled by default at `-1`) was added along
+with `cpp_basic_imu --identify-only`, `--wake`, `--reset-wait-ms`, and
+`--read-window`.
+
+Target testing at 200 kHz on Jetson Orin Nano (`/dev/spidev0.0`, `HINTN=105`,
+`NRST=106`) with the Adafruit BNO085 breakout (PS0/PS1 bridged) isolated the
+remaining SPI failure to a **hardware-level electrical incompatibility**:
+`NRST` and `HINTN` booted normally and the hub clocked out four startup
+transfers before going idle, but received SPI headers were stuck at `ff ff ff ff`
+(`HeaderPeek`) or mostly zeros (`00 00 00 10`, `20 00 10 11`, `00 00 01 fc`,
+`00 00 80 00` in `FixedWindow`). Inspection of the Adafruit BNO085 schematic
+confirms `SCL` (`SCK`) and `SDA` (`MISO`) pass through `Q2` (BSS138 open-drain
+MOSFET level shifters) with `10 kΩ` pull-ups (`R3`/`R4`), which violates the
+Jetson Orin Nano 40-pin header's TI `TXB0108` requirement (> 50 kΩ pull-ups,
+≥ 2 mA push-pull input drive against its ~4 kΩ internal latch; passive `10 kΩ`
+pull-up yields ~0.94 V HIGH on `MISO` once latched LOW, and `SCK` LOW divides
+against `5 kΩ` to ~1.47 V). Direct SPI between a Jetson Orin Nano 40-pin header
+and an Adafruit BNO085 breakout requires an intermediate 3.3 V unidirectional
+push-pull buffer (e.g., `74LVC125A`/`74AHC125`/`TXU0304`), a non-BSS138 3.3 V
+breakout, a direct-GPIO host such as Raspberry Pi, or using the validated
+I²C-SHTP path on `/dev/i2c-7` (which does not use TXB0108).
+
 ## Standard UART-SHTP foundation
 
 Added a separate raw-tty `LinuxUartHal` and bounded UART envelope codec without
@@ -228,12 +259,15 @@ commands, missing startup/grant, malformed replies, and termios restoration.
 
 1. **SPI transaction semantics are not hardware-validated.** HeaderPeek follows
    the documented two-transaction partial-read mechanism, with bounded repeated
-   header validation. FixedWindow retains 1020 payload clocks by default. Neither
-   mode meets a strict dynamic-length/continuous-CS requirement. HINTN readiness,
-   write timing, transaction boundaries, and fixed-window excess clocks need physical
-   acceptance testing. PS0/WAKE is not controlled: writes fail on a bounded
-   readiness timeout if the sensor stays asleep/not ready. This follow-up is not
-   evidence that the user's startup failure has been fixed.
+   header validation and continuation staging. FixedWindow retains 1020 payload
+   clocks by default. Neither mode meets a strict dynamic-length/continuous-CS
+   requirement. Optional `PS0/WAKE` GPIO control (`wake_line_offset`) is now
+   supported; without it, writes fail on a bounded readiness timeout if the hub
+   is idle (`HINTN=1`). Direct Jetson Orin Nano 40-pin SPI (`TXB0108`) to an
+   Adafruit BNO085 breakout (`BSS138` + `10 kΩ` pull-ups on `SCK`/`MISO`) is
+   electrically incompatible without a unidirectional push-pull buffer; physical
+   SPI acceptance still needs a compatible electrical setup (buffered Jetson SPI,
+   non-BSS138 3.3 V breakout, or Raspberry Pi).
 2. **One open sensor per process.** Upstream remains global/single-instance.
    Registry/serialization is a safety boundary, not simultaneous multi-sensor
    support. Separate processes are the supported workaround.

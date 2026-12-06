@@ -8,12 +8,22 @@ def test_receive_and_reset_options_round_trip():
     c = bx.LinuxSpiHalConfig()
     assert c.read_mode == bx.SpiReadMode.HeaderPeek
     assert c.control_reset is True
+    assert c.reset_release_wait_ms == 0
+    assert c.wake_line_offset == -1
     assert c.io_ready_timeout_ms == 125
     c.read_mode = bx.SpiReadMode.FixedWindow
     c.control_reset = False
     c.nrst_line_offset = c.hintn_line_offset  # unused NRST does not collide
+    c.wake_line_offset = 22
     c.io_ready_timeout_ms = 0
     assert c.validate()[0]
+    c.wake_line_offset = -2
+    with pytest.raises(ValueError, match="wake_line_offset"):
+        c.validate()
+    c.wake_line_offset = c.hintn_line_offset
+    with pytest.raises(ValueError, match="WAKE and HINTN"):
+        c.validate()
+    c.wake_line_offset = -1
     for timeout in (-1, 1001):
         c.io_ready_timeout_ms = timeout
         with pytest.raises(ValueError, match="io_ready_timeout"):
